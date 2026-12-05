@@ -184,11 +184,11 @@ test('CONNECT: an IPv6 target is bracketed in both the request line and Host', a
   await tunnel.close();
 });
 
-test('CONNECT: an https proxy is dialled with secureTransport on, a plain one with starttls', async () => {
+test('CONNECT: an https proxy is dialled with secureTransport on, a plain one with off', async () => {
   const plain = proxyReplying(OK_REPLY);
   await (await open(plain.fake)).close();
   assert.deepEqual(plain.fake.call.addr, { hostname: 'proxy.example', port: 3128 });
-  assert.deepEqual(plain.fake.call.opts, { secureTransport: 'starttls', allowHalfOpen: false });
+  assert.deepEqual(plain.fake.call.opts, { secureTransport: 'off', allowHalfOpen: false });
 
   const tls = proxyReplying(OK_REPLY);
   const tunnel = await open(tls.fake, {
@@ -353,4 +353,32 @@ test('Proxy-Connection defaults to keep-alive, and can be changed or omitted', a
     });
     assert.ok(check(latin1(captured.request)), `unexpected request:\n${latin1(captured.request)}`);
   }
+});
+
+test('CONNECT: rejects CRLF in proxyConnection, ":" in username, and bad target when called directly', async () => {
+  const { fake } = proxyReplying(OK_REPLY);
+  await rejectsWithCode(
+    () => open(fake, { proxy: { ...PROXY, proxyConnection: 'keep-alive\r\nX-Evil: 1' } }),
+    codes.CONFIG_INVALID,
+  );
+  await rejectsWithCode(
+    () => open(fake, { proxy: { ...PROXY, username: 'bad:user', password: 'pw' } }),
+    codes.CONFIG_INVALID,
+  );
+  await rejectsWithCode(
+    () => open(fake, { target: { hostname: 'evil.example/path', port: 443 } }),
+    codes.CONFIG_INVALID,
+  );
+  assert.equal(fake.calls.length, 0, 'no socket opened for invalid CONNECT arguments');
+});
+
+test('CONNECT: aborting mid-handshake closes the socket immediately', async () => {
+  const ac = new AbortController();
+  const fake = fakeProxy(async (peer) => {
+    await peer.readUntil(CRLFCRLF);
+    ac.abort(new Error('cancelled mid-connect'));
+    // Server never replies.
+  });
+  await assert.rejects(() => open(fake, { signal: ac.signal }), { message: 'cancelled mid-connect' });
+  assert.ok(fake.call.closed, 'aborted CONNECT handshake must close the socket');
 });

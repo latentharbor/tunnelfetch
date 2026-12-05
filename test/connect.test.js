@@ -182,3 +182,10 @@ test('normalisingConnect flattens every socket the factory returns, passing args
 test('normalisingConnect refuses a non-callable factory', () => {
   assert.throws(() => normalisingConnect(null), { code: 'CONFIG_INVALID' });
 });
+
+test('resolveConnect rejects null/non-object options and invalid exportName', async () => {
+  await rejectsWithCode(() => resolveConnect(null), 'CONFIG_INVALID');
+  await rejectsWithCode(() => resolveConnect([]), 'CONFIG_INVALID');
+  await rejectsWithCode(() => resolveConnect({ exportName: '' }), 'CONFIG_INVALID');
+  await rejectsWithCode(() => resolveConnect({ exportName: 123 }), 'CONFIG_INVALID');
+});

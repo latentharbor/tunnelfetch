@@ -131,3 +131,28 @@ test('the order is configurable', async () => {
   assert.equal(order.at(-1), 'accept', 'a name placed after the marker did not go last');
   await client.close();
 });
+
+test('callerHeaderOrder supports Map, custom iterables, and OrderedHeaders without leaking internals', () => {
+  const map = new Map([['X-Second', '2'], ['X-First', '1']]);
+  assert.deepEqual(callerHeaderOrder('http://x/', { headers: map }), [
+    ['X-Second', '2'],
+    ['X-First', '1'],
+  ]);
+
+  const iterable = {
+    *[Symbol.iterator]() {
+      yield ['X-One', '1'];
+      yield ['X-Two', '2'];
+    },
+  };
+  assert.deepEqual(callerHeaderOrder('http://x/', { headers: iterable }), [
+    ['X-One', '1'],
+    ['X-Two', '2'],
+  ]);
+
+  const oh = new OrderedHeaders([['X-Mixed', 'a'], ['X-Other', 'b']]);
+  assert.deepEqual(callerHeaderOrder('http://x/', { headers: oh }), [
+    ['X-Mixed', 'a'],
+    ['X-Other', 'b'],
+  ]);
+});

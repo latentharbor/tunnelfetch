@@ -99,12 +99,12 @@ test('WINDOW_UPDATE is sent as the consumer drains, on both the stream and the c
   await awaitRequest(server, 1);
   await server.sendResponse(1, [{ name: ':status', value: '200' }]);
   const res = await reqP;
-  // Deliver 100 bytes (exactly the stream window) then 100 more; the client must reopen the window
-  // as it hands bytes to the consumer or the peer would stall — the invariant a broken flow-control
-  // path violates. Here the server sends eagerly, so the test asserts the observable emission.
+  // Deliver 100 bytes (exactly the stream window) then 100 more while the consumer drains; the
+  // client must reopen the window as bytes are consumed or flow control rejects the second frame.
+  const bodyP = readBodyText(res.body);
   await server.sendData(1, enc.encode('x'.repeat(100)), false);
   await server.sendData(1, enc.encode('y'.repeat(100)), true);
-  assert.equal((await readBodyText(res.body)).length, 200);
+  assert.equal((await bodyP).length, 200);
   await new Promise((r) => setTimeout(r, 20));
   const updates = server.events.filter((e) => e.kind === 'window_update');
   const streamInc = updates.filter((u) => u.streamId === 1).reduce((s, u) => s + u.inc, 0);

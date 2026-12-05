@@ -155,3 +155,44 @@ test('the codecs bound their own output, because decodeBody deliberately does no
     'an 8 MiB decompressed body passed a 256 KiB decoder cap',
   );
 });
+
+test('brotli and zstd release the shared instance if stream.getReader() throws and drop oversized memory', async () => {
+  const brotliMod = await import('../../../src/profile/vendor/brotli-dec.js');
+  const zstdMod = await import('../../../src/profile/vendor/zstd-dec.js');
+  const { brotliCompressSync, zstdCompressSync } = await import('node:zlib');
+
+  for (const [name, mod, compress] of [
+    ['br', brotliMod, brotliCompressSync],
+    ['zstd', zstdMod, zstdCompressSync],
+  ]) {
+    const decode = name === 'br' ? mod.br : mod.zstd;
+    // Already-locked stream causes stream.getReader() to throw synchronously.
+    const locked = new ReadableStream();
+    locked.getReader();
+    assert.throws(() => decode(locked), TypeError, `${name}: locked stream must throw`);
+
+    // Shared instance must NOT be stuck busy: normal decode succeeds using shared instance.
+    const raw = new TextEncoder().encode(`ok-${name}`);
+    const packed = new Uint8Array(compress(raw));
+    const sharedBefore = mod._wasm.shared;
+    const out = await new Response(decode(new Response(packed).body)).arrayBuffer();
+    assert.equal(new TextDecoder().decode(out), `ok-${name}`);
+    assert.equal(mod._wasm.shared, sharedBefore, `${name}: shared instance should be reused when small`);
+
+    // Growing linear memory past 4 MiB must discard _shared on release().
+    const pagesNeeded = Math.ceil((5 * 1024 * 1024 - sharedBefore.memory.buffer.byteLength) / 65536);
+    if (pagesNeeded > 0) sharedBefore.memory.grow(pagesNeeded);
+    assert.ok(sharedBefore.memory.buffer.byteLength > 4 * 1024 * 1024);
+    const out2 = await new Response(decode(new Response(packed).body)).arrayBuffer();
+    assert.equal(new TextDecoder().decode(out2), `ok-${name}`);
+    assert.notEqual(
+      mod._wasm.shared,
+      sharedBefore,
+      `${name}: oversized shared WASM instance must be discarded on release()`,
+    );
+    assert.ok(
+      mod._wasm.shared.memory.buffer.byteLength <= 4 * 1024 * 1024,
+      `${name}: freshly instantiated shared memory must be compact`,
+    );
+  }
+});

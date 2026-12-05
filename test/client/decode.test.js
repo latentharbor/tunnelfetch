@@ -691,3 +691,82 @@ test('a finite cap does NOT take the native relay path, so the bomb guard surviv
 test("passthrough advertises gzip, unlike decompress:false", () => {
   assert.equal(acceptEncodingFor(null), 'gzip, deflate');
 });
+
+test('acceptEncodingFor deduplicates case variants while validating every entry', () => {
+  assert.equal(
+    acceptEncodingFor({ br: upperDecoder, BR: upperDecoder, zstd: upperDecoder }),
+    'gzip, deflate, br, zstd',
+  );
+  assert.throws(
+    () => acceptEncodingFor({ br: upperDecoder, BR: 'not-a-fn' }),
+    (e) => e.code === 'HTTP_CONTENT_ENCODING',
+  );
+});
+
+test('Content-Encoding stack depth is capped to prevent header-stacking DoS', async () => {
+  await rejectsWithCode(
+    () => decodeBody(readableFrom([PAYLOAD]), 'gzip, gzip, gzip, gzip, gzip, gzip'),
+    'HTTP_CONTENT_ENCODING',
+  );
+});
+
+test('typed package errors (TimeoutError, LimitError, Http2Error, TlsError) pass through wrapCoding untouched', async () => {
+  const { TimeoutError, LimitError, Http2Error, TlsError, codes } = await import('../../src/errors.js');
+  const wire = await compress(PAYLOAD, 'gzip');
+  for (const err of [
+    new TimeoutError(codes.TIMEOUT_IDLE, 'idle elapsed'),
+    new LimitError(codes.LIMIT_BODY, 'too big'),
+    new Http2Error(codes.HTTP2_STREAM_CLOSED, 'reset'),
+    new TlsError(codes.TLS_RECORD, 'bad mac'),
+  ]) {
+    const got = await assert.rejects(
+      () => collect(decodeBody(readableThatErrors([wire.subarray(0, 40)], err), 'gzip')),
+      (e) => e === err,
+    );
+    assert.equal(got, undefined);
+  }
+});
+
+test('gzip decompression bomb throws LimitError (not HttpError) and cancels source immediately', async () => {
+  const { LimitError } = await import('../../src/errors.js');
+  const bomb = await compress(new Uint8Array(2 * 1024 * 1024), 'gzip');
+  let sourceCancelled = false;
+  let sent = false;
+  const source = new ReadableStream({
+    pull(c) {
+      if (!sent) {
+        sent = true;
+        c.enqueue(bomb);
+        return;
+      }
+      return new Promise(() => {});
+    },
+    cancel() {
+      sourceCancelled = true;
+    },
+  });
+  await assert.rejects(
+    () => collect(decodeBody(source, 'gzip', null, 64 * 1024)),
+    (e) => e instanceof LimitError && e.code === 'LIMIT_BODY',
+  );
+  assert.equal(sourceCancelled, true);
+});
+
+test('IdentityTransformStream fast path propagates pre-ready cancellation to srcReader', async () => {
+  let cancelledWith = null;
+  const source = new ReadableStream({
+    pull() {
+      return new Promise(() => {}); // stalls before 2-byte sniff resolves
+    },
+    cancel(reason) {
+      cancelledWith = reason;
+    },
+  });
+  await withIdentity(async () => {
+    const decoded = decodeBody(source, 'gzip', null, Infinity);
+    const reader = decoded.getReader();
+    await reader.cancel('abandoned early');
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(cancelledWith, 'abandoned early');
+  });
+});

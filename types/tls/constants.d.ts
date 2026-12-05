@@ -21,6 +21,9 @@ export namespace HANDSHAKE_TYPE {
     let key_update: number;
     let message_hash: number;
 }
+export const HANDSHAKE_TYPE_NAME: {
+    [k: string]: string;
+};
 /** Legacy record-layer version. Always 0x0303 on the wire after ClientHello (RFC 8446 s5.1). */
 export const LEGACY_VERSION: 771;
 export const TLS12: 771;
@@ -61,27 +64,18 @@ export namespace CIPHER {
     let TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384: number;
     let TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384: number;
 }
-/** Reverse map for error messages. A server that picks something unlisted still gets a hex code. */
+/** Reverse map for error messages. */
 export const CIPHER_NAME: {
     [k: string]: string;
 };
-/** Offered in ClientHello, in preference order. */
+/** Default TLS 1.3 suites in curl's captured preference order (AES-256 before AES-128). */
 export const TLS13_CIPHERS: number[];
-/**
- * curl 8.21.0 / OpenSSL 3.6.3 offers its TLS 1.3 suites in this exact order — AES-256-GCM,
- * ChaCha20-Poly1305, AES-128-GCM — captured off the wire 2026-08-01 (`0x1302 0x1303 0x1301`).
- * ChaCha20 is SECOND, right after AES-256-GCM; that is "curl's position" for it.
- *
- * TLS13_CIPHERS above leads with AES-128, which is the order this package has always offered and
- * which the offline test server keys its default suite selection off; reordering it would change
- * the negotiated suite across the whole suite. So this curl-faithful order is used ONLY when a
- * ChaCha20 implementation has been injected — i.e. when the caller has opted into being able to
- * perform every suite curl offers — and never otherwise. See connect.js.
- */
+/** TLS 1.3 suites in curl 8.21.0's captured order when a ChaCha20 implementation is injected. */
 export const TLS13_CIPHERS_WITH_CHACHA: number[];
+/** Default TLS 1.2 suites in curl's relative order (AES-256 before AES-128, ECDSA before RSA). */
 export const TLS12_CIPHERS: number[];
 /**
- * Per-suite parameters. `hash` drives the whole key schedule; `keyLen` the AEAD key size.
+ * Per-suite parameters. `hash` drives the key schedule; `keyLen` the AEAD key size.
  * @typedef {object} CipherParams
  * @property {'SHA-256' | 'SHA-384'} hash the only hashes any negotiable suite selects
  * @property {number} hashLen
@@ -107,16 +101,10 @@ export namespace GROUP {
 export const GROUP_NAME: {
     [k: string]: string;
 };
-/**
- * Offered in preference order. X25519 first because it is the modern default and the runtime's
- * WebCrypto has it; secp256r1 second because RFC 8446 s9.1 makes it mandatory to implement, so
- * offering both means no compliant server can fail to find a match.
- */
+/** Default supported_groups in preference order (X25519 first, then NIST curves). */
 export const SUPPORTED_GROUPS: number[];
 /**
- * WebCrypto parameters per group, discriminated on `kind` because X25519 sizes its shared
- * secret in bytes while ECDH sizes it in bits, and the ML-KEM hybrid is not a WebCrypto
- * primitive at all — it carries wire sizes only, and hybrid.js owns the crypto.
+ * Group parameters discriminated on `kind` (`x25519`, `ec`, or `hybrid`).
  * @typedef {{ kind: 'x25519', algorithm: { name: string }, publicLen: number, secretLen: number }
  *   | { kind: 'ec', algorithm: { name: string, namedCurve: string }, publicLen: number,
  *       secretBits: number }
@@ -124,10 +112,7 @@ export const SUPPORTED_GROUPS: number[];
  *       mlkemPublicLen: number, mlkemSecretKeyLen: number, mlkemCiphertextLen: number,
  *       classicalPublicLen: number, classicalSecretLen: number }} GroupParams
  */
-/**
- * WebCrypto parameters per group. x448 and the finite-field groups are absent by design.
- * @type {{ [group: number]: GroupParams }}
- */
+/** @type {{ [group: number]: GroupParams }} */
 export const GROUP_PARAMS: {
     [group: number]: GroupParams;
 };
@@ -152,24 +137,17 @@ export namespace SIG_SCHEME {
 export const SIG_SCHEME_NAME: {
     [k: string]: string;
 };
-/**
- * Offered in signature_algorithms. SHA-1 schemes are deliberately absent: they are forbidden in
- * TLS 1.3 handshake signatures and are not worth accepting in 1.2 either.
- */
+/** Default signature_algorithms (SHA-1 schemes excluded). */
 export const SUPPORTED_SIG_SCHEMES: number[];
 /**
- * How to verify one signature scheme with WebCrypto. `format: 'ecdsa-der'` marks the schemes
- * whose wire signatures need the DER-to-P1363 conversion before subtle.verify will take them.
+ * WebCrypto verification parameters per signature scheme.
  * @typedef {object} SigSchemeParams
  * @property {{ name: string, namedCurve?: string, hash?: string }} import importKey algorithm
  * @property {{ name: string, hash?: string, saltLength?: number }} verify verify() algorithm
  * @property {'ecdsa-der'} [format]
  * @property {number} [curveOrderLen] byte width of the curve order, ECDSA only
  */
-/**
- * How to verify each scheme with WebCrypto. Absent entries are rejected with a named error.
- * @type {{ [scheme: number]: SigSchemeParams }}
- */
+/** @type {{ [scheme: number]: SigSchemeParams }} */
 export const SIG_SCHEME_PARAMS: {
     [scheme: number]: SigSchemeParams;
 };
@@ -211,19 +189,14 @@ export const ALERT_DESC: {
 /** RFC 8446 s5.1: plaintext fragments are at most 2^14 bytes; ciphertext adds at most 256. */
 export const MAX_PLAINTEXT: number;
 export const MAX_CIPHERTEXT: number;
-/** The only protocol we will negotiate. Offering h2 we cannot speak would be a footgun. */
 export const ALPN_HTTP11: "http/1.1";
-/**
- * RFC 8446 s4.1.3: a TLS 1.2 server that is really 1.3-aware signals a downgrade attempt by
- * planting these in the last 8 bytes of ServerHello.random. A 1.3-capable client that lands on
- * 1.2 must abort when it sees them.
- */
+/** RFC 8446 s4.1.3 downgrade sentinels planted in the last 8 bytes of ServerHello.random. */
 export const DOWNGRADE_SENTINEL_12: Uint8Array<ArrayBuffer>;
 export const DOWNGRADE_SENTINEL_11: Uint8Array<ArrayBuffer>;
 /** RFC 8446 s4.1.3: HelloRetryRequest is a ServerHello whose random is this fixed value. */
 export const HELLO_RETRY_REQUEST_RANDOM: Uint8Array<ArrayBuffer>;
 /**
- * Per-suite parameters. `hash` drives the whole key schedule; `keyLen` the AEAD key size.
+ * Per-suite parameters. `hash` drives the key schedule; `keyLen` the AEAD key size.
  */
 export type CipherParams = {
     /**
@@ -244,9 +217,7 @@ export type CipherParams = {
     sig?: "ecdsa" | "rsa" | undefined;
 };
 /**
- * WebCrypto parameters per group, discriminated on `kind` because X25519 sizes its shared
- * secret in bytes while ECDH sizes it in bits, and the ML-KEM hybrid is not a WebCrypto
- * primitive at all — it carries wire sizes only, and hybrid.js owns the crypto.
+ * Group parameters discriminated on `kind` (`x25519`, `ec`, or `hybrid`).
  */
 export type GroupParams = {
     kind: "x25519";
@@ -275,8 +246,7 @@ export type GroupParams = {
     classicalSecretLen: number;
 };
 /**
- * How to verify one signature scheme with WebCrypto. `format: 'ecdsa-der'` marks the schemes
- * whose wire signatures need the DER-to-P1363 conversion before subtle.verify will take them.
+ * WebCrypto verification parameters per signature scheme.
  */
 export type SigSchemeParams = {
     /**

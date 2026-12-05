@@ -224,9 +224,9 @@ async function computeBinder(chRaw, chPsk, psk, hash, prefixPieces) {
 }
 
 /** ServerHello/HelloRetryRequest share one wire shape; only the random distinguishes them. */
-function buildServerHello({ random, sessionIdEcho, cipher, extensions }) {
+function buildServerHello({ legacyVersion = LEGACY_VERSION, random, sessionIdEcho, cipher, extensions }) {
   const body = new Builder()
-    .u16(LEGACY_VERSION)
+    .u16(legacyVersion)
     .push(random)
     .vector(1, sessionIdEcho)
     .u16(cipher)
@@ -455,17 +455,23 @@ async function drive(record, identity, opts, state, kill) {
   const transcript = new Transcript(hash);
   transcript.update(ch.raw);
 
+  if (opts.preServerHelloCcs) {
+    await record.writeChangeCipherSpec();
+  }
+
   if (opts.hrr) {
     // RFC 8446 s4.4.1: the HRR transcript replaces ClientHello1 with message_hash(Hash(CH1)).
     await transcript.replaceWithMessageHash();
     const hrr = buildServerHello({
+      legacyVersion: opts.hrr.legacyVersion ?? LEGACY_VERSION,
       random: HELLO_RETRY_REQUEST_RANDOM,
       sessionIdEcho: ch.sessionId,
       cipher: opts.hrr.cipher ?? suite,
       extensions: [
-        rawExtension(EXTENSION.supported_versions, u16(TLS13)),
+        opts.hrr.omitSupportedVersions ? null : rawExtension(EXTENSION.supported_versions, u16(TLS13)),
         rawExtension(EXTENSION.key_share, u16(opts.hrr.group)), // bare group, no key
         opts.hrr.cookie ? rawExtension(EXTENSION.cookie, vector(2, opts.hrr.cookie)) : null,
+        ...(opts.hrr.extraExtensions ?? []),
       ],
     });
     state.hrrRaw = hrr;
@@ -565,6 +571,7 @@ async function drive(record, identity, opts, state, kill) {
       resumption || opts.pskSelectUnoffered
         ? rawExtension(EXTENSION.pre_shared_key, u16(opts.pskSelectedIdentity ?? 0))
         : null,
+      ...(opts.shExtra ?? []),
     ],
   });
   transcript.update(sh);
@@ -622,6 +629,19 @@ async function drive(record, identity, opts, state, kill) {
     // CertificateVerify. The transcript itself always advances honestly — the wrong-transcript
     // misbehaviour lies only about which hash gets signed, which is exactly the attack shape.
     transcript.update(ee);
+    let certReqMsg = null;
+    if (opts.requestCertificate !== undefined) {
+      const ctx = opts.requestCertificate;
+      const sigAlgExt = rawExtension(
+        EXTENSION.signature_algorithms,
+        vector(2, concat([u16(0x0403), u16(0x0804)])),
+      );
+      certReqMsg = handshakeMessage(
+        HANDSHAKE_TYPE.certificate_request,
+        new Builder().vector(1, ctx).vector(2, sigAlgExt).build(),
+      );
+      transcript.update(certReqMsg);
+    }
     const hashThroughEe = await transcript.hash();
     transcript.update(certMsg);
     const hashThroughCert = await transcript.hash();
@@ -641,9 +661,9 @@ async function drive(record, identity, opts, state, kill) {
     if (opts.corruptFinished) vd[0] ^= 0xff;
     const fin = handshakeMessage(HANDSHAKE_TYPE.finished, vd);
     transcript.update(fin);
-    state.flightLengths = [ee, certMsg, cv, fin].map((m) => m.byteLength);
+    msgs = certReqMsg ? [ee, certReqMsg, certMsg, cv, fin] : [ee, certMsg, cv, fin];
+    state.flightLengths = msgs.map((m) => m.byteLength);
 
-    msgs = [ee, certMsg, cv, fin];
     if (opts.flightOrder === 'certificateFirst') msgs = [certMsg, ee, cv, fin];
   }
 
@@ -678,6 +698,14 @@ async function drive(record, identity, opts, state, kill) {
   if (opts.earlyAppData) await record.writeAppData(opts.earlyAppData);
 
   await record.setReceiveKeys({ cipher: suite, secret: hsSecrets.client });
+  if (opts.requestCertificate !== undefined) {
+    const clientCert = await expectHs(record, HANDSHAKE_TYPE.certificate, 'client Certificate');
+    const cc = new Cursor(clientCert.body, 'client Certificate');
+    state.clientCertRequestContext = cc.vector(1, 'certificate_request_context').slice();
+    state.clientCertificateList = cc.vector(3, 'certificate_list').slice();
+    cc.end('client Certificate');
+    transcript.update(clientCert.raw);
+  }
   const clientFin = await expectHs(record, HANDSHAKE_TYPE.finished, 'client Finished');
   const expected = await finishedVerifyData(hash, hsSecrets.client, await transcript.hash());
   if (!timingSafeEqual(clientFin.body, expected)) {

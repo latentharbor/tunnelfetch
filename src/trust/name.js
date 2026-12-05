@@ -1,23 +1,12 @@
-// Certificate identity matching (RFC 6125 / RFC 9110 s4.3.4), plus the name-subtree predicates
-// shared with name-constraint enforcement in path.js.
-//
-// Positions taken here, all in the fail-closed direction:
-//
-//   * Only subjectAltName is consulted. The Common Name fallback died in browsers years ago
-//     because a CN is free text that CAs historically failed to police; resurrecting it would
-//     re-open every "CN=*" misissuance. A certificate with no SAN matches nothing.
-//   * No IDNA. Correct IDNA needs the full UTS-46 mapping tables; an approximation would happily
-//     equate names that real resolvers distinguish. Callers must present A-labels (punycode);
-//     a non-ASCII hostname is refused with a clear error instead of a wrong answer.
-//   * Wildcards per current CA/Browser Forum practice: one '*', alone in the leftmost label,
-//     covering exactly one label, and never for a name with fewer than two labels behind it.
+// Certificate identity matching (RFC 6125 / RFC 9110 s4.3.4) and name-subtree predicates.
+// Fail-closed: SAN-only (CN is never consulted), no IDNA guessing (A-labels only), strict wildcards.
 
 import { CertificateError, ConfigError, codes } from '../errors.js';
 import { equal, toHex } from '../util/bytes.js';
 
 // ------------------------------------------------------------------ IP literal parsing
 
-/** Strict dotted-quad. Leading zeros are refused: "010" is octal to some stacks, ten to others. */
+/** Strict dotted-quad IPv4 (no leading zeros). */
 function parseIpv4(text) {
   const parts = text.split('.');
   if (parts.length !== 4) return null;
@@ -32,25 +21,19 @@ function parseIpv4(text) {
   return out;
 }
 
-/**
- * IPv6 per RFC 4291 s2.2: hex groups, at most one '::' standing for one or more zero groups,
- * optional embedded dotted-quad in the final 32 bits. Zone indices ("%eth0") are refused — they
- * name a local interface and have no meaning in a certificate.
- */
+/** RFC 4291 s2.2 IPv6 literal (no zone indices). */
 function parseIpv6(text) {
   if (text.includes('%')) return null;
   const halves = text.split('::');
   if (halves.length > 2) return null;
 
-  // Parse one colon-separated run into 16-bit groups. `isTail` marks the run that ends the
-  // address, the only place an embedded IPv4 may appear.
   const parseRun = (run, isTail) => {
     if (run === '') return [];
     const groups = [];
     const parts = run.split(':');
     for (let i = 0; i < parts.length; i++) {
       const p = parts[i];
-      if (p === '') return null; // ':::' or stray leading/trailing ':'
+      if (p === '') return null;
       if (p.includes('.')) {
         if (!isTail || i !== parts.length - 1) return null;
         const v4 = parseIpv4(p);
@@ -70,7 +53,7 @@ function parseIpv6(text) {
     const right = parseRun(halves[1], true);
     if (!left || !right) return null;
     const missing = 8 - left.length - right.length;
-    if (missing < 1) return null; // '::' must stand for at least one group
+    if (missing < 1) return null;
     groups = [...left, ...new Array(missing).fill(0), ...right];
   } else {
     groups = parseRun(text, true);
@@ -85,27 +68,25 @@ function parseIpv6(text) {
 }
 
 /**
- * Parse an IP literal (v4 dotted-quad or v6, optionally [bracketed]) to raw bytes, else null.
+ * Parse an IP literal (IPv4 dotted-quad or IPv6, optionally `[bracketed]` for IPv6 only).
  * @param {string} text
  * @returns {Uint8Array | null}
  */
 export function parseIp(text) {
-  let t = text;
-  if (t.startsWith('[') && t.endsWith(']')) t = t.slice(1, -1);
-  if (t.includes(':')) return parseIpv6(t);
-  if (/^[0-9.]+$/.test(t)) return parseIpv4(t);
+  if (text.startsWith('[') && text.endsWith(']')) {
+    const inner = text.slice(1, -1);
+    return inner.includes(':') ? parseIpv6(inner) : null;
+  }
+  if (text.includes(':')) return parseIpv6(text);
+  if (/^[0-9.]+$/.test(text)) return parseIpv4(text);
   return null;
 }
 
 // ------------------------------------------------------------------ hostname handling
 
 const isAscii = (s) => /^[\x21-\x7e]*$/.test(s);
+const isLdhHost = (s) => /^[A-Za-z0-9.-]+$/.test(s);
 
-/**
- * Normalise the caller's requested identity: exactly one trailing dot stripped (an FQDN marker,
- * not part of the identity), ASCII lowercased. Anything unservable throws CONFIG_INVALID — this
- * is the caller's own input, not the peer's, so it is a configuration error, not a mismatch.
- */
 function normalizeHostname(hostname) {
   if (typeof hostname !== 'string' || hostname.length === 0) {
     throw new ConfigError(codes.CONFIG_INVALID, 'hostname to verify must be a non-empty string');
@@ -115,7 +96,8 @@ function normalizeHostname(hostname) {
   }
   const ip = parseIp(hostname);
   if (ip) return { ip, host: hostname };
-  let host = hostname.endsWith('.') ? hostname.slice(0, -1) : hostname;
+  const hadTrailingDot = hostname.endsWith('.');
+  const host = hadTrailingDot ? hostname.slice(0, -1) : hostname;
   if (host.length === 0) {
     throw new ConfigError(codes.CONFIG_INVALID, `hostname "${hostname}" has no labels`);
   }
@@ -125,43 +107,54 @@ function normalizeHostname(hostname) {
       `hostname "${hostname}" is not ASCII; IDNA is not implemented — pass the A-label (punycode) form`,
     );
   }
+  if (host.endsWith('.')) {
+    throw new ConfigError(codes.CONFIG_INVALID, `hostname "${hostname}" has a trailing empty label`);
+  }
+  if (hadTrailingDot && parseIpv4(host) !== null) {
+    throw new ConfigError(
+      codes.CONFIG_INVALID,
+      `hostname "${hostname}" is an IPv4 literal with a trailing dot`,
+    );
+  }
+  if (host.includes('..')) {
+    throw new ConfigError(codes.CONFIG_INVALID, `hostname "${hostname}" contains an empty label`);
+  }
+  if (host.includes('*') || !isLdhHost(host)) {
+    throw new ConfigError(
+      codes.CONFIG_INVALID,
+      `hostname "${hostname}" contains invalid DNS hostname characters`,
+    );
+  }
   return { ip: null, host: host.toLowerCase() };
 }
 
-/**
- * One SAN dNSName against the (lowercased, ASCII) query. Returns false rather than throwing for
- * a malformed SAN entry: the certificate may carry other, valid entries, and a name that cannot
- * be interpreted safely simply cannot match anything.
- */
+/** Match one SAN dNSName against the lowercased ASCII query host (zero array allocations). */
 function dnsNameMatches(san, host) {
-  if (san.length === 0 || san.includes('\0') || !isAscii(san)) return false;
+  if (san.length === 0 || host.startsWith('.') || san.includes('\0') || !isAscii(san)) return false;
   const s = san.toLowerCase();
-  if (!s.includes('*')) return s === host;
-  // Wildcard rules: the '*' must be the entire leftmost label ("w*.x" and "a.*.b" are refused),
-  // must be backed by at least two literal labels ("*.com" would cover a whole TLD), and matches
-  // exactly one label — "*.example.com" covers "a.example.com", never "a.b.example.com" and
-  // never the bare "example.com".
+  if (!s.includes('*')) {
+    if (s.startsWith('.') || s.endsWith('.') || s.includes('..')) return false;
+    return s === host;
+  }
+  // Wildcard must be the entire leftmost label, backed by >= 2 non-empty labels, matching 1 label.
   if (!s.startsWith('*.')) return false;
   const rest = s.slice(2);
-  if (rest.includes('*')) return false;
-  const restLabels = rest.split('.');
-  if (restLabels.length < 2 || restLabels.some((l) => l.length === 0)) return false;
-  const hostLabels = host.split('.');
-  if (hostLabels.length !== restLabels.length + 1) return false;
-  if (hostLabels[0].length === 0) return false;
-  return hostLabels.slice(1).join('.') === rest;
+  if (rest.includes('*') || rest.startsWith('.') || rest.endsWith('.') || rest.includes('..')) {
+    return false;
+  }
+  if (rest.indexOf('.') < 0) return false;
+  const dot = host.indexOf('.');
+  if (dot <= 0) return false;
+  return host.length === dot + 1 + rest.length && host.endsWith(rest);
 }
 
 const describeIp = (bytes) =>
   bytes.byteLength === 4 ? Array.from(bytes).join('.') : toHex(bytes).replace(/(....)(?=.)/g, '$1:');
 
 /**
- * Verify that `cert` is a certificate for `hostname`. Returns nothing; every non-match throws
- * CERT_NAME_MISMATCH with the entries that were considered, so one log line shows exactly how
- * close the certificate was.
- *
+ * Verify that `cert` matches `hostname`. Throws CERT_NAME_MISMATCH on any non-match.
  * @param {import('./x509.js').Certificate} cert
- * @param {string} hostname DNS name (A-label form) or IP literal, per the request URL
+ * @param {string} hostname DNS name (A-label form) or IP literal
  * @returns {void}
  */
 export function matchesIdentity(cert, hostname) {
@@ -176,8 +169,6 @@ export function matchesIdentity(cert, hostname) {
     );
   }
   if (ip) {
-    // An IP identity matches only iPAddress entries, by raw bytes. A dNSName that happens to
-    // spell the same address is a CA mistake, not an identity (RFC 6125 s1.7.2).
     for (const entry of san.ip) {
       if (equal(entry, ip)) return;
     }
@@ -204,9 +195,7 @@ export function matchesIdentity(cert, hostname) {
 // ------------------------------------------------------------------ name-constraint predicates
 
 /**
- * RFC 5280 s4.2.1.10 dNSName subtree: a constraint "example.com" covers the host itself and any
- * subdomain, at a label boundary. The seen-in-the-wild ".example.com" form covers subdomains
- * only. An empty constraint covers every DNS name (used by permittedSubtrees to say "any DNS").
+ * RFC 5280 s4.2.1.10 dNSName subtree match at a label boundary.
  * @param {string} name
  * @param {string} base
  * @returns {boolean}
@@ -220,7 +209,24 @@ export function dnsWithinSubtree(name, base) {
 }
 
 /**
- * iPAddress subtree: same family, and (address & mask) equal on every byte.
+ * Check whether a SAN dNSName violates an excluded dNSName subtree.
+ * Rejects both direct subtree membership and wildcards `*.rest` that cover any excluded name.
+ * @param {string} name
+ * @param {string} base
+ * @returns {boolean}
+ */
+export function dnsExcludedBySubtree(name, base) {
+  if (dnsWithinSubtree(name, base)) return true;
+  const n = name.toLowerCase();
+  if (!n.startsWith('*.') || n.length <= 2) return false;
+  const rest = n.slice(2);
+  const b = base.toLowerCase();
+  const bare = b.startsWith('.') ? b.slice(1) : b;
+  return bare.length > rest.length + 1 && bare.endsWith(`.${rest}`);
+}
+
+/**
+ * iPAddress subtree match: same address family and `(ip & mask) === (addr & mask)`.
  * @param {Uint8Array} ip
  * @param {Uint8Array} addr
  * @param {Uint8Array} mask

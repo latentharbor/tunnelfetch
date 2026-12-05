@@ -485,3 +485,132 @@ test('system mode accepts the revocation knob (config-level only, no live chain 
   assert.notEqual(err.code, codes.CONFIG_INVALID,
     `revocation on mode system must be accepted as config, got: ${err.message}`);
 });
+
+// ================================================================ hardening regressions
+
+test('multiple matching SingleResponses fail closed when any matching entry is non-good or stale', async () => {
+  // First matching entry is good, second is revoked -> MUST reject as OCSP_REVOKED.
+  const goodThenRevoked = goodStaple({
+    extraSingles: [{
+      issuer: fx.intermediate, subject: fx.leaf, status: 'good',
+      thisUpdate: NOW - HOUR, nextUpdate: NOW + DAY,
+    }],
+    status: 'revoked',
+    revocationTime: NOW - DAY,
+    reason: 1,
+  });
+  await rejectsWithCode(() => check(goodThenRevoked), codes.OCSP_REVOKED);
+
+  // First matching entry is good, second is unknown -> MUST reject as OCSP_UNKNOWN.
+  const goodThenUnknown = goodStaple({
+    extraSingles: [{
+      issuer: fx.intermediate, subject: fx.leaf, status: 'good',
+      thisUpdate: NOW - HOUR, nextUpdate: NOW + DAY,
+    }],
+    status: 'unknown',
+  });
+  await rejectsWithCode(() => check(goodThenUnknown), codes.OCSP_UNKNOWN);
+
+  // First matching entry is fresh good, second matching entry is stale good -> MUST reject as OCSP_STALE.
+  const freshThenStale = goodStaple({
+    extraSingles: [{
+      issuer: fx.intermediate, subject: fx.leaf, status: 'good',
+      thisUpdate: NOW - HOUR, nextUpdate: NOW + DAY,
+    }],
+    status: 'good',
+    thisUpdate: NOW - 10 * DAY,
+    nextUpdate: NOW - 2 * DAY,
+  });
+  await rejectsWithCode(() => check(freshThenStale), codes.OCSP_STALE);
+});
+
+test('an unsupported CertID hash OID in an unrelated SingleResponse does not abort matching ours', async () => {
+  const other = makeCert({ subject: { CN: 'unrelated.test' }, issuer: fx.intermediate });
+  const staple = goodStaple({
+    extraSingles: [{
+      issuer: fx.intermediate,
+      subject: other,
+      hashOidOverride: '1.2.840.113549.2.5', // MD5 on unrelated serial
+      thisUpdate: NOW - HOUR,
+      nextUpdate: NOW + DAY,
+    }],
+  });
+  await check(staple);
+});
+
+test('producedAt in future beyond skew and outside responder validity are rejected', async () => {
+  await rejectsWithCode(
+    () => check(goodStaple({ producedAt: NOW + HOUR, thisUpdate: NOW - HOUR, nextUpdate: NOW + DAY })),
+    codes.OCSP_STALE, /producedAt/);
+
+  // Responder is valid at NOW, but producedAt predates responder.notBefore.
+  const recentResponder = makeCert({
+    ...responderOpts,
+    notBefore: NOW - 30 * 60 * 1000,
+    notAfter: NOW + 10 * DAY,
+  });
+  await rejectsWithCode(
+    () => check(goodStaple({
+      signer: recentResponder,
+      certs: [recentResponder.der],
+      producedAt: NOW - 2 * HOUR,
+      thisUpdate: NOW - 2 * HOUR,
+      nextUpdate: NOW + DAY,
+    })),
+    codes.OCSP_UNVERIFIED, /producedAt/);
+});
+
+test('nextUpdate - thisUpdate lifetime is capped at 14 days', async () => {
+  await check(goodStaple({ thisUpdate: NOW - HOUR, nextUpdate: NOW + 13 * DAY }));
+  await rejectsWithCode(
+    () => check(goodStaple({ thisUpdate: NOW - HOUR, nextUpdate: NOW + 15 * DAY })),
+    codes.OCSP_STALE, /14-day maximum/);
+});
+
+test('delegated responder rollover tries matching certs instead of breaking on the first expired one', async () => {
+  const expiredResponder = makeCert({
+    ...responderOpts, notBefore: NOW - 30 * DAY, notAfter: NOW - DAY,
+  });
+  const freshResponder = makeCert({
+    ...responderOpts, notBefore: NOW - DAY, notAfter: NOW + 30 * DAY,
+  });
+  // Both share subject DN ("CN=OCSP Responder, O=tunnelfetch"); expired appears first.
+  const staple = goodStaple({
+    signer: freshResponder,
+    certs: [expiredResponder.der, freshResponder.der],
+  });
+  await check(staple);
+});
+
+test('MAX_OCSP_CERTS cap rejects BasicOCSPResponse with > 8 attached certificates', async () => {
+  const responder = makeCert(responderOpts);
+  const nineCerts = Array.from({ length: 9 }, () => responder.der);
+  await rejectsWithCode(
+    () => check(goodStaple({ signer: responder, certs: nineCerts })),
+    codes.OCSP_PARSE, /exceeding maximum 8/);
+});
+
+test('OCSP DER strictness: signature unusedBits, empty extensions, and non-constructed EXPLICIT', () => {
+  const single = seq(
+    seq(seq(oid('1.3.14.3.2.26'), tlv(0x05)), octet(new Uint8Array(20)), octet(new Uint8Array(20)), int(1)),
+    ctxPrim(0, new Uint8Array(0)),
+    genTime(NOW),
+  );
+  const wrapBasic = (basic) =>
+    seq(enumerated(0), ctx(0, seq(oid('1.3.6.1.5.5.7.48.1.1'), octet(basic))));
+
+  // Non-zero unusedBits on OCSP signature BIT STRING.
+  const tbs = seq(ctx(2, octet(new Uint8Array(20))), genTime(NOW), seq(single));
+  const badSig = wrapBasic(seq(tbs, seq(oid('1.2.840.10045.4.3.2')), tlv(0x03, [1, 0x02])));
+  assert.throws(() => parseOcspResponse(badSig), (e) => e.code === codes.OCSP_PARSE && /unused bits/.test(e.message));
+
+  // Empty responseExtensions SEQUENCE.
+  const tbsEmptyExt = seq(ctx(2, octet(new Uint8Array(20))), genTime(NOW), seq(single), ctx(1, seq()));
+  const emptyExt = wrapBasic(seq(tbsEmptyExt, seq(oid('1.2.840.10045.4.3.2')), tlv(0x03, [0, 1, 2])));
+  assert.throws(() => parseOcspResponse(emptyExt), (e) => e.code === codes.OCSP_PARSE && /empty responseExtensions/.test(e.message));
+
+  // Primitive (non-constructed) [1] responseExtensions wrapper.
+  const tbsPrimExt = seq(ctx(2, octet(new Uint8Array(20))), genTime(NOW), seq(single), ctxPrim(1, seq()));
+  const primExt = wrapBasic(seq(tbsPrimExt, seq(oid('1.2.840.10045.4.3.2')), tlv(0x03, [0, 1, 2])));
+  assert.throws(() => parseOcspResponse(primExt), (e) => e.code === codes.OCSP_PARSE && /constructed/.test(e.message));
+});

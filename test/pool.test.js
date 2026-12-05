@@ -240,3 +240,56 @@ test("the pool key separates 'none' policies that differ in pins", () => {
   assert.notEqual(a, b, 'two different pin sets shared one key under mode none');
   assert.notEqual(a, none, 'pinned-but-unverified shared a key with wholly unverified');
 });
+
+test('global capacity evicts the oldest idle connection across ALL keys instead of dropping the newest', async () => {
+  const p = new ConnectionPool({ maxPerKey: 10, maxTotal: 2 });
+  const c1 = conn('1');
+  const c2 = conn('2');
+  const c3 = conn('3');
+  assert.equal(p.release('k1', c1, true), true);
+  assert.equal(p.release('k2', c2, true), true);
+  assert.equal(p.release('k3', c3, true), true);
+  assert.equal(p.idleCount, 2);
+  assert.equal(p.stats.evicted, 1);
+  assert.equal(p.stats.discarded, 0);
+  await Promise.resolve();
+  assert.equal(c1.closed, 1, 'oldest idle connection across keys must be evicted and closed');
+  assert.equal(c3.closed, 0, 'newest proven-alive connection must be kept');
+  assert.equal(p.take('k1'), null);
+  assert.equal(p.take('k2'), c2);
+  assert.equal(p.take('k3'), c3);
+});
+
+test('poolKey isolates proxy passwords (without exposing plaintext) and proxyConnection', () => {
+  const p1 = { protocol: 'http', hostname: 'p.example', port: 8080, username: 'u', password: 'secret-one' };
+  const p2 = { protocol: 'http', hostname: 'p.example', port: 8080, username: 'u', password: 'secret-two' };
+  const k1 = poolKey({ ...base, proxy: p1 });
+  const k2 = poolKey({ ...base, proxy: p2 });
+  assert.notEqual(k1, k2, 'different proxy passwords must not share a pooled connection');
+  assert.ok(!k1.includes('secret-one'), 'plaintext proxy password must not appear in poolKey');
+  assert.ok(!k2.includes('secret-two'), 'plaintext proxy password must not appear in poolKey');
+
+  const pcDefault = poolKey({ ...base, proxy: { protocol: 'http', hostname: 'p.example', port: 8080 } });
+  const pcKeep = poolKey({ ...base, proxy: { protocol: 'http', hostname: 'p.example', port: 8080, proxyConnection: 'keep-alive' } });
+  const pcClose = poolKey({ ...base, proxy: { protocol: 'http', hostname: 'p.example', port: 8080, proxyConnection: 'close' } });
+  const pcNull = poolKey({ ...base, proxy: { protocol: 'http', hostname: 'p.example', port: 8080, proxyConnection: null } });
+  assert.equal(pcDefault, pcKeep);
+  assert.equal(new Set([pcDefault, pcClose, pcNull]).size, 3);
+});
+
+test('poolKey handles null anchors safely and distinguishes pre-parsed anchor objects', () => {
+  assert.doesNotThrow(() => poolKey({ ...base, trust: { mode: 'anchors', anchors: null } }));
+  const a1 = poolKey({ ...base, trust: { mode: 'anchors', anchors: [{ spkiDer: new Uint8Array([1, 2, 3]) }] } });
+  const a2 = poolKey({ ...base, trust: { mode: 'anchors', anchors: [{ spkiDer: new Uint8Array([4, 5, 6]) }] } });
+  const a3 = poolKey({ ...base, trust: { mode: 'anchors', anchors: [{ spki: { spkiDer: new Uint8Array([7, 8, 9]) } }] } });
+  const a4 = poolKey({ ...base, trust: { mode: 'anchors', anchors: [{ raw: new Uint8Array([10, 11, 12]) }] } });
+  assert.equal(new Set([a1, a2, a3, a4]).size, 4);
+});
+
+test('poolKey recursively canonicalises nested tls objects and Uint8Array values', () => {
+  const k1 = poolKey({ ...base, tls: { nested: { b: 2, a: 1 }, buf: new Uint8Array([0x0a, 0x0b]) } });
+  const k2 = poolKey({ ...base, tls: { buf: new Uint8Array([0x0a, 0x0b]), nested: { a: 1, b: 2 } } });
+  const k3 = poolKey({ ...base, tls: { nested: { a: 1, b: 2 }, buf: new Uint8Array([0x0a, 0x0c]) } });
+  assert.equal(k1, k2);
+  assert.notEqual(k1, k3);
+});

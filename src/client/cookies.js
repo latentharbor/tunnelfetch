@@ -1,41 +1,21 @@
-// RFC 6265 cookie jar, DOM-free.
-//
-// Two discipline points shape this file:
-//
-// 1. Rejection is silent BY SPECIFICATION. RFC 6265 says a UA that dislikes a Set-Cookie
-//    (domain mismatch, Secure over http, bare-TLD domain) ignores it and moves on — erroring
-//    would let any response header abort the fetch. Silent is not invisible, though: every
-//    ignored cookie increments `jar.rejected`, because "why is my session cookie missing"
-//    is otherwise undebuggable.
-//
-// 2. The clock is injected. On the target runtime Date.now() is frozen during synchronous
-//    execution and only advances across I/O, so expiry logic that calls Date.now() directly
-//    is untestable there and subtly wrong in production. Everything time-shaped goes through
-//    `this._now()`.
+// RFC 6265 / 6265bis DOM-free cookie jar with domain indexing and injectable clock.
+
+const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+const MAX_COOKIE_BYTES = 4096;
+const MAX_EXPIRY_MS = 8.64e15;
 
 /**
- * Parse a cookie date per RFC 6265 s5.1.1 — NOT Date.parse. Date.parse accepts formats the
- * RFC rejects, rejects formats the RFC accepts (two-digit years, odd delimiters), and differs
- * between engines; cookies from 1990s-era servers still use every shape the RFC grandfathers.
- *
- * The algorithm: split into tokens on "delimiters", then find — in any order, first match per
- * category wins — a time (hh:mm:ss), a day (1-2 digits), a month (3-letter name), and a year
- * (2-4 digits). Each token may carry trailing non-digit junk after the match.
- *
+ * Parse a cookie date per RFC 6265 s5.1.1, rejecting nonexistent calendar dates (e.g. Feb 30).
  * @param {string} s
- * @returns {number|null} epoch milliseconds UTC, or null if the string is not a cookie date.
+ * @returns {number | null} epoch milliseconds UTC, or null
  */
 export function parseCookieDate(s) {
-  // Delimiter set per the RFC: %x09 / %x20-2F / %x3B-40 / %x5B-60 / %x7B-7E.
   const tokens = s.split(/[\x09\x20-\x2f\x3b-\x40\x5b-\x60\x7b-\x7e]+/).filter((t) => t !== '');
-  const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
   let time = null;
   let day = null;
   let month = null;
   let year = null;
   for (const tok of tokens) {
-    // Order of checks mirrors the RFC: time, day, month, year; a token is consumed by the
-    // first category it matches AND that is still unset.
     if (time === null) {
       const m = /^(\d{1,2}):(\d{1,2}):(\d{1,2})(?:\D.*)?$/.exec(tok);
       if (m) {
@@ -66,20 +46,24 @@ export function parseCookieDate(s) {
     }
   }
   if (time === null || day === null || month === null || year === null) return null;
-  // Two-digit pivot: 70-99 are 19xx, 00-69 are 20xx. Three-digit years are not a thing the
-  // RFC recognises; a "year" of 100-1600 falls to the <1601 floor below.
   if (year >= 70 && year <= 99) year += 1900;
   else if (year >= 0 && year <= 69) year += 2000;
   const [hh, mm, ss] = time;
   if (day < 1 || day > 31 || year < 1601 || hh > 23 || mm > 59 || ss > 59) return null;
   const ms = Date.UTC(year, month, day, hh, mm, ss);
-  // Date.UTC rolls over out-of-range days (Feb 31 -> Mar 3); the RFC treats those as simply
-  // "some date", and rollover is what every UA ships, so we accept the rolled value.
+  const check = new Date(ms);
+  if (
+    check.getUTCFullYear() !== year ||
+    check.getUTCMonth() !== month ||
+    check.getUTCDate() !== day
+  ) {
+    return null;
+  }
   return ms;
 }
 
 /**
- * RFC 6265 s5.1.4: the default path is the request path up to (not including) its last '/'.
+ * RFC 6265 s5.1.4 default path.
  * @param {string} requestPath
  * @returns {string}
  */
@@ -98,12 +82,11 @@ export function defaultPath(requestPath) {
 export function pathMatches(requestPath, cookiePath) {
   if (requestPath === cookiePath) return true;
   if (!requestPath.startsWith(cookiePath)) return false;
-  // Prefix match counts only when the boundary is a '/', so /foo does not match /foobar.
   return cookiePath.endsWith('/') || requestPath[cookiePath.length] === '/';
 }
 
 /**
- * RFC 6265 s5.1.3 domain-match: exact, or host ends with '.' + domain.
+ * RFC 6265 s5.1.3 domain-match: exact or host ends with '.' + domain.
  * @param {string} host
  * @param {string} cookieDomain
  * @returns {boolean}
@@ -113,33 +96,30 @@ export function domainMatches(host, cookieDomain) {
   return host.endsWith('.' + cookieDomain);
 }
 
-/** Very loose IPv4/IPv6 literal check — a suffix "domain match" on an IP makes no sense. */
 const looksLikeIp = (host) =>
   /^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.includes(':') || /^\[.*\]$/.test(host);
 
-let seqCounter = 0; // creation-order tiebreak; the injected clock may legally stand still
+let seqCounter = 0;
 
 /**
- * A stored cookie, as entries() exposes it. Records are live jar state, not copies.
+ * A stored cookie record (live jar state).
  * @typedef {object} Cookie
  * @property {string} name
- * @property {string} value quotes already stripped
- * @property {string} domain lowercased; the Domain attribute, or the request host
- * @property {boolean} hostOnly true when no Domain attribute applied — exact-host match only
+ * @property {string} value
+ * @property {string} domain
+ * @property {boolean} hostOnly
  * @property {string} path
  * @property {boolean} secure
  * @property {boolean} httpOnly
- * @property {string | null} sameSite lowercased attribute value, stored verbatim — servers send
- *   values outside strict/lax/none and this jar does not enforce SameSite anyway
- * @property {number} expiry epoch ms; Infinity for a session cookie
- * @property {number} creation epoch ms from the injected clock, kept across overwrites (s5.3)
- * @property {number} seq creation-order tiebreak for the frozen-clock runtime
+ * @property {string | null} sameSite
+ * @property {number} expiry epoch ms, or Infinity for session cookies
+ * @property {number} creation epoch ms from the injected clock
+ * @property {number} seq creation-order tiebreak
  */
 
 /**
  * @typedef {object} CookieJarOptions
- * @property {() => number} [now] injectable clock returning epoch ms. On the target runtime
- *   Date.now() freezes for a whole execution slice, so expiry must be testable via this knob.
+ * @property {() => number} [now] injectable clock returning epoch ms
  * @property {number} [maxCookies] global cap, default 3000
  * @property {number} [maxPerDomain] per-domain cap, default 50
  */
@@ -147,33 +127,72 @@ let seqCounter = 0; // creation-order tiebreak; the injected clock may legally s
 export class CookieJar {
   /**
    * @param {CookieJarOptions} [options]
-   *   The caps exist because this jar lives inside a long-lived Worker isolate: an unbounded
-   *   jar fed by a hostile or merely enthusiastic server is a slow memory leak, so overflow
-   *   evicts the oldest cookies instead of growing.
    */
   constructor({ now = () => Date.now(), maxCookies = 3000, maxPerDomain = 50 } = {}) {
+    /** @private */
     this._now = now;
+    /** @private */
     this._maxCookies = maxCookies;
+    /** @private */
     this._maxPerDomain = maxPerDomain;
-    /** @type {Map<string, Cookie>} key "domain|path|name" -> cookie record */
-    this._cookies = new Map();
+    /** @private @type {Map<string, { count: number, byPath: Map<string, Map<string, Cookie>> }>} */
+    this._byDomain = new Map();
+    /** @private */
+    this._size = 0;
+    /** @private */
     this._rejected = 0;
   }
 
-  /** Count of Set-Cookie values ignored per RFC rules — the observability hook. */
+  /** Count of Set-Cookie values ignored per RFC rules. */
   get rejected() {
     return this._rejected;
   }
 
   get size() {
-    return this._cookies.size;
+    return this._size;
+  }
+
+  /** @private */
+  _get(domain, path, name) {
+    return this._byDomain.get(domain)?.byPath.get(path)?.get(name);
+  }
+
+  /** @private @param {Cookie} cookie */
+  _put(cookie) {
+    let bucket = this._byDomain.get(cookie.domain);
+    if (!bucket) {
+      bucket = { count: 0, byPath: new Map() };
+      this._byDomain.set(cookie.domain, bucket);
+    }
+    let byName = bucket.byPath.get(cookie.path);
+    if (!byName) {
+      byName = new Map();
+      bucket.byPath.set(cookie.path, byName);
+    }
+    if (!byName.has(cookie.name)) {
+      bucket.count++;
+      this._size++;
+    }
+    byName.set(cookie.name, cookie);
+  }
+
+  /** @private */
+  _delete(domain, path, name) {
+    const bucket = this._byDomain.get(domain);
+    if (!bucket) return false;
+    const byName = bucket.byPath.get(path);
+    if (!byName || !byName.delete(name)) return false;
+    if (byName.size === 0) bucket.byPath.delete(path);
+    bucket.count--;
+    this._size--;
+    if (bucket.count === 0) this._byDomain.delete(domain);
+    return true;
   }
 
   /**
-   * Ingest the Set-Cookie values of one response. Never throws on a bad cookie — rejection is
-   * silent per RFC 6265, counted in `rejected`.
-   * @param {string|URL} url the request URL the response belongs to
-   * @param {string[]} setCookieValues one array entry per Set-Cookie header
+   * Ingest Set-Cookie values from one response. Rejections are silent and counted in `rejected`.
+   * @param {string | URL} url
+   * @param {string[]} setCookieValues
    * @returns {void}
    */
   setFromResponse(url, setCookieValues) {
@@ -186,31 +205,29 @@ export class CookieJar {
   }
 
   /**
+   * @private
    * @param {string} host
    * @param {boolean} requestSecure
    * @param {string} requestPath
    * @param {string} setCookie
-   * @returns {boolean} stored or deliberately deleted (true) vs ignored (false)
+   * @returns {boolean}
    */
   _setOne(host, requestSecure, requestPath, setCookie) {
     if (typeof setCookie !== 'string') return false;
     const semi = setCookie.indexOf(';');
     const pair = semi === -1 ? setCookie : setCookie.slice(0, semi);
-    // RFC 6265 s5.2: no '=' in the name-value pair means ignore the whole thing.
     const eq = pair.indexOf('=');
     if (eq === -1) return false;
     const name = pair.slice(0, eq).trim();
     let value = pair.slice(eq + 1).trim();
     if (name === '') return false;
-    // Control characters in name or value are a smuggling vector, not a cookie.
     if (/[\x00-\x1f\x7f]/.test(name) || /[\x00-\x1f\x7f]/.test(value)) return false;
     if (/[\s;,]/.test(name)) return false;
-    // A quoted value is stored with its quotes stripped, matching what UAs send back.
     if (value.length >= 2 && value[0] === '"' && value.at(-1) === '"') value = value.slice(1, -1);
+    if (name.length + value.length > MAX_COOKIE_BYTES) return false;
 
-    // ---- attributes: names case-insensitive, LAST occurrence of each wins, unknown ignored.
-    let maxAge = null; // seconds, may be <= 0
-    let expires = null; // epoch ms
+    let maxAge = null;
+    let expires = null;
     let domainAttr = null;
     let pathAttr = null;
     let secure = false;
@@ -224,14 +241,10 @@ export class CookieJar {
         switch (aname) {
           case 'expires': {
             const t = parseCookieDate(avalue);
-            // An unparseable date means "ignore this attribute", never "reject the cookie":
-            // the RFC's error recovery is per-attribute.
             if (t !== null) expires = t;
             break;
           }
           case 'max-age': {
-            // s5.2.2: first char must be a digit or '-', remainder digits; anything else
-            // means ignore the attribute (Max-Age=forever is not an error, it is noise).
             if (/^-?\d+$/.test(avalue)) maxAge = Number(avalue);
             break;
           }
@@ -253,65 +266,26 @@ export class CookieJar {
             sameSite = avalue.toLowerCase();
             break;
           default:
-            // Unknown attributes are explicitly ignored (s5.2 last paragraph).
             break;
         }
       }
     }
 
-    // Secure cookies may only be SET over https, not just sent over it — otherwise an http
-    // man-in-the-middle can plant a cookie the application later trusts as Secure.
     if (secure && !requestSecure) return false;
 
-    // ---- cookie name prefixes (RFC 6265bis s5.4; storage model s5.7 steps 20-21)
-    //
-    // A "__Secure-"/"__Host-" name is the server's claim that the cookie was set with specific
-    // attributes, and the receiving server trusts the NAME as proof of them. A Set-Cookie that
-    // breaks its own name's claim is therefore refused whole — storing it "repaired" would
-    // manufacture exactly the proof the server must not get.
-    //
-    // Matching is case-INSENSITIVE (s5.4 "UAs MUST match cookie name prefixes
-    // case-insensitively"): servers routinely compare names case-insensitively, so a
-    // "__SeCuRe-" lookalike must face the same rules as the honest spelling or it can
-    // impersonate the protected cookie. The regexes carry no 'u' flag on purpose: without it,
-    // /i folding can never map a non-ASCII character onto an ASCII one, making the match
-    // exactly ASCII-case-insensitive.
-    //
-    // The mimicry rule for nameless cookies (s5.7 step 22) needs no code: pairs with no '='
-    // or an empty name were refused above, so a value can never pose as a prefixed name.
+    // RFC 6265bis s5.4 / s5.7 cookie name prefixes (ASCII case-insensitive).
     if (/^__secure-/i.test(name)) {
-      // Step 20 requires only the Secure attribute here; being set over a secure channel is
-      // the check directly above. Together: https and Secure, or nothing.
       if (!secure) return false;
     } else if (/^__host-/i.test(name)) {
-      // Step 21: Secure, host-only, Path=/. Two clauses are deliberately stricter than the
-      // storage-model letter, matching the server-facing contract (s4.1.3.2: "a Secure
-      // attribute, a Path attribute with a value of /, and no Domain attribute"):
-      //  - the Domain attribute must be ABSENT, not merely resolve to host-only (the no-dot
-      //    and IP-literal branches below keep Domain=<host> host-only, but the name promised
-      //    no Domain at all);
-      //  - the Path attribute's value must literally be "/", not an invalid value that the
-      //    default-path fallback would quietly repair to "/".
-      // Both refuse strictly more than s5.7 asks, never less — fail closed.
       if (!secure || domainAttr !== null || pathAttr !== '/') return false;
     }
 
-    // ---- domain validation
     let domain = host;
     let hostOnly = true;
     if (domainAttr !== null) {
-      // Public-suffix guard, minimal version: a domain with no dot is a bare TLD ("com",
-      // "org", "internal"), and accepting it would let one site set cookies for every site
-      // under that TLD. A real public-suffix list (which would also catch "co.uk") is out of
-      // scope here and deliberately NOT approximated further — a half-faked PSL is worse than
-      // a documented gap, because it changes behaviour silently as the fake grows. The one
-      // legitimate no-dot case, Domain=localhost on localhost, is exact-equal to the host and
-      // handled by treating it as host-only, which is what the PSL algorithm prescribes.
       if (!domainAttr.includes('.')) {
         if (domainAttr !== host) return false;
-        // fall through with hostOnly = true, domain = host
       } else if (looksLikeIp(host)) {
-        // A Domain attribute on an IP-literal request only makes sense as an exact match.
         if (domainAttr !== host) return false;
       } else {
         if (!domainMatches(host, domainAttr)) return false;
@@ -322,23 +296,38 @@ export class CookieJar {
 
     const path = pathAttr && pathAttr[0] === '/' ? pathAttr : defaultPath(requestPath);
 
-    // ---- expiry: Max-Age wins over Expires when both are present (s5.3 step 3).
     const now = this._now();
-    let expiry = Infinity; // session cookie: lives as long as the jar
+    let expiry = Infinity;
     if (maxAge !== null) {
-      // Max-Age <= 0 means "expire immediately", i.e. delete any existing cookie.
-      expiry = maxAge <= 0 ? -Infinity : now + maxAge * 1000;
+      if (maxAge <= 0) {
+        expiry = -Infinity;
+      } else {
+        const delta = maxAge * 1000;
+        expiry = Number.isFinite(delta) && now + delta <= MAX_EXPIRY_MS ? now + delta : MAX_EXPIRY_MS;
+      }
     } else if (expires !== null) {
       expiry = expires;
     }
 
-    const key = `${domain}|${path}|${name}`;
-    const existing = this._cookies.get(key);
+    let existing = this._get(domain, path, name);
+    if (existing && existing.expiry <= now) {
+      this._delete(domain, path, name);
+      existing = undefined;
+    }
+
+    // Leave Secure Cookies Alone (RFC 6265bis s5.7): an insecure origin cannot overwrite,
+    // delete, or shadow an existing live Secure cookie.
+    if (!requestSecure) {
+      if (existing?.secure) return false;
+      if (this._hasMatchingSecureCookie(host, domain, path, name, now)) return false;
+    }
+
     if (expiry <= now) {
-      // Setting an already-expired cookie is the standard deletion idiom.
-      this._cookies.delete(key);
+      this._delete(domain, path, name);
       return true;
     }
+
+    /** @type {Cookie} */
     const record = {
       name,
       value,
@@ -349,47 +338,108 @@ export class CookieJar {
       httpOnly,
       sameSite,
       expiry,
-      // Overwriting keeps the ORIGINAL creation time (s5.3 step 11.3) so the s5.4 sort order
-      // is stable across refreshes of the same cookie.
       creation: existing ? existing.creation : now,
       seq: existing ? existing.seq : seqCounter++,
     };
-    // Map insertion order would put an overwrite at the end; delete-then-set keeps eviction
-    // scanning simple while `seq` preserves true creation order.
-    this._cookies.delete(key);
-    this._cookies.set(key, record);
-    this._enforceCaps(domain);
+    this._put(record);
+    this._enforceCaps(domain, now);
     return true;
   }
 
   /**
-   * Evict expired cookies first, then the oldest by creation, per-domain then globally.
-   * @param {string} domain
+   * Check whether a non-secure Set-Cookie would collide with or shadow a live Secure cookie.
+   * @private
    */
-  _enforceCaps(domain) {
-    const now = this._now();
-    for (const [k, c] of this._cookies) if (c.expiry <= now) this._cookies.delete(k);
-
-    const inDomain = [...this._cookies.values()].filter((c) => c.domain === domain);
-    if (inDomain.length > this._maxPerDomain) {
-      inDomain.sort((a, b) => a.creation - b.creation || a.seq - b.seq);
-      for (const c of inDomain.slice(0, inDomain.length - this._maxPerDomain)) {
-        this._cookies.delete(`${c.domain}|${c.path}|${c.name}`);
+  _hasMatchingSecureCookie(host, domain, path, name, now) {
+    const ip = looksLikeIp(host);
+    let d = host;
+    for (;;) {
+      const bucket = this._byDomain.get(d);
+      if (bucket) {
+        for (const [cPath, byName] of bucket.byPath) {
+          const c = byName.get(name);
+          if (!c || !c.secure) continue;
+          if (c.expiry <= now) {
+            this._delete(d, cPath, name);
+            continue;
+          }
+          const domainOverlap =
+            c.hostOnly
+              ? c.domain === host && (d === domain || domainMatches(c.domain, domain))
+              : domainMatches(host, c.domain) &&
+                (domainMatches(domain, c.domain) || domainMatches(c.domain, domain));
+          if (domainOverlap && (pathMatches(path, cPath) || pathMatches(cPath, path))) {
+            return true;
+          }
+        }
       }
+      if (ip) break;
+      const dot = d.indexOf('.');
+      if (dot === -1) break;
+      d = d.slice(dot + 1);
     }
-    if (this._cookies.size > this._maxCookies) {
-      const all = [...this._cookies.values()].sort(
-        (a, b) => a.creation - b.creation || a.seq - b.seq,
-      );
-      for (const c of all.slice(0, all.length - this._maxCookies)) {
-        this._cookies.delete(`${c.domain}|${c.path}|${c.name}`);
+    return false;
+  }
+
+  /**
+   * Purge expired cookies inside one domain bucket.
+   * @private
+   */
+  _purgeExpiredInBucket(domain, bucket, now) {
+    for (const [path, byName] of bucket.byPath) {
+      for (const [name, c] of byName) {
+        if (c.expiry <= now) this._delete(domain, path, name);
       }
     }
   }
 
   /**
-   * The Cookie header value for a request, or null if no cookie matches.
-   * @param {string|URL} url
+   * Enforce per-domain and global caps only when exceeded, purging expired cookies first.
+   * @private
+   * @param {string} domain
+   * @param {number} now
+   */
+  _enforceCaps(domain, now) {
+    const bucket = this._byDomain.get(domain);
+    if ((!bucket || bucket.count <= this._maxPerDomain) && this._size <= this._maxCookies) {
+      return;
+    }
+
+    if (bucket && bucket.count > this._maxPerDomain) {
+      this._purgeExpiredInBucket(domain, bucket, now);
+      const current = this._byDomain.get(domain);
+      if (current && current.count > this._maxPerDomain) {
+        const inDomain = [];
+        for (const byName of current.byPath.values()) {
+          for (const c of byName.values()) inDomain.push(c);
+        }
+        inDomain.sort((a, b) => a.creation - b.creation || a.seq - b.seq);
+        const drop = inDomain.length - this._maxPerDomain;
+        for (let i = 0; i < drop; i++) {
+          const c = inDomain[i];
+          this._delete(c.domain, c.path, c.name);
+        }
+      }
+    }
+
+    if (this._size > this._maxCookies) {
+      for (const [d, b] of [...this._byDomain]) this._purgeExpiredInBucket(d, b, now);
+      if (this._size > this._maxCookies) {
+        const all = this.entries();
+        all.sort((a, b) => a.creation - b.creation || a.seq - b.seq);
+        const drop = all.length - this._maxCookies;
+        for (let i = 0; i < drop; i++) {
+          const c = all[i];
+          this._delete(c.domain, c.path, c.name);
+        }
+      }
+    }
+  }
+
+  /**
+   * Build the Cookie header value for a request URL, or null when no cookie matches.
+   * Walks only matching domain suffixes (`O(labels)`).
+   * @param {string | URL} url
    * @returns {string | null}
    */
   headerFor(url) {
@@ -399,20 +449,36 @@ export class CookieJar {
     const requestPath = u.pathname || '/';
     const secureChannel = u.protocol === 'https:';
     const now = this._now();
+    const ip = looksLikeIp(host);
+    /** @type {Cookie[]} */
     const matched = [];
-    for (const [key, c] of this._cookies) {
-      if (c.expiry <= now) {
-        this._cookies.delete(key); // lazy expiry sweep; the injected clock decides "now"
-        continue;
+
+    let d = host;
+    let isExact = true;
+    for (;;) {
+      const bucket = this._byDomain.get(d);
+      if (bucket) {
+        for (const [path, byName] of bucket.byPath) {
+          if (!pathMatches(requestPath, path)) continue;
+          for (const [name, c] of byName) {
+            if (c.expiry <= now) {
+              this._delete(d, path, name);
+              continue;
+            }
+            if (!isExact && c.hostOnly) continue;
+            if (c.secure && !secureChannel) continue;
+            matched.push(c);
+          }
+        }
       }
-      if (c.hostOnly ? host !== c.domain : !domainMatches(host, c.domain)) continue;
-      if (!pathMatches(requestPath, c.path)) continue;
-      if (c.secure && !secureChannel) continue;
-      matched.push(c);
+      if (ip) break;
+      const dot = d.indexOf('.');
+      if (dot === -1) break;
+      d = d.slice(dot + 1);
+      isExact = false;
     }
+
     if (matched.length === 0) return null;
-    // s5.4: longer paths first, then earlier creation first. The seq tiebreak matters because
-    // the frozen-clock runtime hands out identical creation timestamps within one task.
     matched.sort(
       (a, b) => b.path.length - a.path.length || a.creation - b.creation || a.seq - b.seq,
     );
@@ -420,10 +486,17 @@ export class CookieJar {
   }
 
   /**
-   * Everything currently stored, for tests and debugging. Records are live; do not mutate.
+   * All stored cookies (live records; do not mutate).
    * @returns {Cookie[]}
    */
   entries() {
-    return [...this._cookies.values()];
+    /** @type {Cookie[]} */
+    const out = [];
+    for (const bucket of this._byDomain.values()) {
+      for (const byName of bucket.byPath.values()) {
+        for (const c of byName.values()) out.push(c);
+      }
+    }
+    return out;
   }
 }

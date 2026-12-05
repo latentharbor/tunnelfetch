@@ -831,3 +831,133 @@ test('plaintextDuplex() does not read the transport until someone reads it', asy
   await new Promise((r) => setTimeout(r, 0));
   assert.equal(pulls, 1, 'a real read must reach the transport exactly once');
 });
+
+// ================================================================ Phase 1 state-machine & DoS fixes
+
+test('non-handshake records cannot interleave mid-fragmented handshake message (RFC 8446 s5.1)', async () => {
+  const partial = hs(11, pattern(200)).subarray(0, 50);
+  // Interleaved compat CCS while _hsLen > 0
+  {
+    const { rl } = fixed(concat([record(22, partial), record(20, [1])]));
+    await rejectsWithCode(() => rl.nextHandshakeMessage(), codes.TLS_RECORD, /interleaved mid-handshake/);
+  }
+  // Interleaved warning alert (user_canceled) while _hsLen > 0
+  {
+    const { rl } = fixed(concat([record(22, partial), record(21, [1, 90])]));
+    await rejectsWithCode(() => rl.nextHandshakeMessage(), codes.TLS_RECORD, /interleaved mid-handshake/);
+  }
+  // Interleaved encrypted application_data (even 0-length) while _hsLen > 0
+  {
+    const { rl, push } = interactive();
+    await rl.setReceiveKeys({ cipher: AES128, secret: SS });
+    const peer = await aeadFor(SS);
+    push(await seal(peer, 0, 22, partial));
+    push(await seal(peer, 1, 23, new Uint8Array(0)));
+    await rejectsWithCode(() => rl.nextHandshakeMessage(), codes.TLS_RECORD, /interleaved mid-handshake/);
+  }
+});
+
+test('plaintext application_data (including 0-length) before encryption is rejected', async () => {
+  for (const payload of [new Uint8Array(0), utf8('hello')]) {
+    const { rl } = fixed(record(23, payload));
+    await rejectsWithCode(
+      () => rl.nextHandshakeMessage(),
+      codes.TLS_RECORD,
+      /plaintext application_data record before encryption started/,
+    );
+  }
+});
+
+test('writes fail after fatal peer alert or truncation', async () => {
+  // Fatal peer alert
+  {
+    const { rl } = fixed(record(21, [2, 40]));
+    await rejectsWithCode(() => rl.nextHandshakeMessage(), codes.TLS_ALERT);
+    await rejectsWithCode(() => rl.writeHandshake(hs(1, [0])), codes.TLS_ALERT);
+  }
+  // Truncation
+  {
+    const { rl } = fixed(Uint8Array.from([22, 3]));
+    await rejectsWithCode(() => rl.nextHandshakeMessage(), codes.TLS_TRUNCATED);
+    await rejectsWithCode(() => rl.writeHandshake(hs(1, [0])), codes.TLS_TRUNCATED);
+  }
+});
+
+test('malformed NewSessionTicket sets fatal state and sends fatal decode_error alert', async () => {
+  const { a, b } = duplexPair();
+  const rl = new RecordLayer(a, {
+    onPostHandshake: () => {
+      throw new Error('malformed ticket');
+    },
+  });
+  await rl.setSendKeys({ cipher: AES128, secret: CS });
+  await rl.setReceiveKeys({ cipher: AES128, secret: SS });
+  rl.markHandshakeComplete();
+  const wireP = collect(b.readable);
+  const bw = b.writable.getWriter();
+  const peer = await aeadFor(SS);
+  void bw.write(await seal(peer, 0, 22, hs(4, pattern(12)))).catch(() => {});
+  await assert.rejects(() => rl.readAppData(), /malformed ticket/);
+  const wire = await wireP;
+  const recvClient = await aeadFor(CS);
+  const opened = await recvClient.decrypt(0, wire.subarray(5), wire.subarray(0, 5));
+  assert.equal(opened.type, 21);
+  eq(opened.plaintext, Uint8Array.from([2, 50]), 'fatal decode_error (50)');
+  // Subsequent writes must fail because _fatal was set.
+  await rejectsWithCode(() => rl.writeAppData(utf8('after-fatal')), codes.TLS_HANDSHAKE);
+});
+
+test('NewSessionTicket flood past cap fails closed with unexpected_message', async () => {
+  const { rl, push } = interactive({ maxSessionTickets: 3 });
+  await rl.setReceiveKeys({ cipher: AES128, secret: SS });
+  rl.markHandshakeComplete();
+  const peer = await aeadFor(SS);
+  for (let i = 0; i < 4; i++) {
+    push(await seal(peer, i, 22, hs(4, pattern(12))));
+  }
+  await rejectsWithCode(() => rl.readAppData(), codes.TLS_HANDSHAKE, /NewSessionTickets/);
+});
+
+test('TLS 1.3 post-decrypt failures send accurate alert codes (record_overflow, unexpected_message)', async () => {
+  // All-zero inner plaintext -> unexpected_message (10)
+  {
+    const { a, b } = duplexPair();
+    const rl = new RecordLayer(a);
+    await rl.setSendKeys({ cipher: AES128, secret: CS });
+    await rl.setReceiveKeys({ cipher: AES128, secret: SS });
+    const wireP = collect(b.readable);
+    const bw = b.writable.getWriter();
+    const peer = await aeadFor(SS);
+    void bw.write(await seal(peer, 0, 0, new Uint8Array(0), 5)).catch(() => {});
+    await rejectsWithCode(() => rl.nextHandshakeMessage(), codes.TLS_RECORD, /no content type/);
+    const wire = await wireP;
+    const recvClient = await aeadFor(CS);
+    const opened = await recvClient.decrypt(0, wire.subarray(5), wire.subarray(0, 5));
+    assert.equal(opened.type, 21);
+    eq(opened.plaintext, Uint8Array.from([2, 10]), 'fatal unexpected_message (10)');
+  }
+  // Decrypted plaintext > 16384 -> record_overflow (22)
+  {
+    const { a, b } = duplexPair();
+    const rl = new RecordLayer(a);
+    await rl.setSendKeys({ cipher: AES128, secret: CS });
+    await rl.setReceiveKeys({ cipher: AES128, secret: SS });
+    const wireP = collect(b.readable);
+    const bw = b.writable.getWriter();
+    const { key, iv } = await trafficKeys(S256, SS, 16, 12);
+    const gcm = await crypto.subtle.importKey('raw', key, 'AES-GCM', false, ['encrypt']);
+    const inner = new Uint8Array(16385 + 1);
+    inner[16385] = 23;
+    const hdr = concat([u8(23), u16(0x0303), u16(inner.byteLength + 16)]);
+    const ct = new Uint8Array(
+      await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: hdr }, gcm, inner),
+    );
+    void bw.write(concat([hdr, ct])).catch(() => {});
+    await rejectsWithCode(() => rl.nextHandshakeMessage(), codes.TLS_RECORD, /exceeds 16384/);
+    const wire = await wireP;
+    const recvClient = await aeadFor(CS);
+    const opened = await recvClient.decrypt(0, wire.subarray(5), wire.subarray(0, 5));
+    assert.equal(opened.type, 21);
+    eq(opened.plaintext, Uint8Array.from([2, 22]), 'fatal record_overflow (22)');
+  }
+});

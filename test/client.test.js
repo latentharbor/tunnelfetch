@@ -203,12 +203,14 @@ test('Connection: close prevents reuse', async () => {
 
 test('a small body cancelled after the socket already drained it is still reusable', async () => {
   // The reuse rule is about the SOCKET reaching the framed end, not about the caller reading
-  // everything. A short body is pulled into the stream's queue in one go, so the wire is already
-  // at a clean boundary; discarding the buffered copy changes nothing on the connection.
+  // everything. Once the first pull drains a short body from the wire, cancelling before the
+  // trailing EOF read leaves the connection at a clean boundary and reusable.
   const server = sequenceServer([response({ body: 'ignored' }), response({ body: 'second' })]);
   const { client, net } = clientFor(server.handler);
   const first = await client.fetch('http://origin.example/1');
-  await first.body.cancel();
+  const reader = first.body.getReader();
+  await reader.read(); // pulls all 7 bytes, reaching the declared Content-Length end
+  await reader.cancel();
   const second = await client.fetch('http://origin.example/2');
   assert.equal(await second.text(), 'second', 'the second response must not be the first one’s tail');
   assert.equal(net.calls.length, 1);
@@ -626,4 +628,193 @@ test('mutable tls options are copied too, not only trust', () => {
   clientRandom[0] = 0xff;
   assert.deepEqual(client.options.tls.groups, [0x001d, 0x0017]);
   assert.equal(client.options.tls.clientRandom[0], 0);
+});
+
+// ------------------------------------------------------------------ signals, 205, ergonomics, h2
+
+test('per-request init.signal and Request.signal cancel requests and compose with client.options.signal', async () => {
+  const hanging = fakeNetwork(async ({ reader }) => {
+    await readRequestHead(reader);
+    await new Promise(() => {}); // never answers
+  });
+  const clientAc = new AbortController();
+  const client = new Client({ connect: hanging.connect, forceTunnel: true, signal: clientAc.signal });
+
+  // 1. Per-request init.signal aborts while awaiting headers
+  const reqAc = new AbortController();
+  const reason = new Error('per-request abort');
+  setTimeout(() => reqAc.abort(reason), 25);
+  await assert.rejects(
+    () => client.fetch('http://origin.example/', { signal: reqAc.signal }),
+    (e) => e === reason,
+  );
+
+  // 2. Pre-aborted Request.signal rejects immediately without dialling
+  const callsBefore = hanging.calls.length;
+  const preAborted = new AbortController();
+  preAborted.abort(new Error('already aborted'));
+  await assert.rejects(
+    () => client.fetch(new Request('http://origin.example/', { signal: preAborted.signal })),
+    /already aborted/,
+  );
+  assert.equal(hanging.calls.length, callsBefore);
+
+  // 3. Per-request signal is forwarded to nativeFetch delegation too
+  let seenSignal = null;
+  const nativeClient = new Client({
+    nativeFetch: async (_url, init) => {
+      seenSignal = init.signal;
+      return new Response('native');
+    },
+  });
+  const ac3 = new AbortController();
+  await nativeClient.fetch('http://origin.example/', { signal: ac3.signal });
+  assert.equal(seenSignal, ac3.signal);
+
+  await client.close();
+  await nativeClient.close();
+});
+
+test('205 Reset Content cancels any dropped body stream and settles deadlines immediately', async () => {
+  const server = sequenceServer([
+    utf8('HTTP/1.1 205 Reset Content\r\ncontent-length: 5\r\n\r\nhello'),
+  ]);
+  const { client } = clientFor(server.handler);
+  const res = await client.fetch('http://origin.example/reset');
+  assert.equal(res.status, 205);
+  assert.equal(res.body, null);
+  await client.idle();
+  assert.equal(client._deadlines.size, 0, 'dropped 205 body must cancel and clear its idle timer');
+  await client.close();
+});
+
+test('redirect:error cancels response body and throws REDIRECT_DISALLOWED', async () => {
+  const server = sequenceServer([
+    response({ status: 302, headers: { location: '/other' }, body: 'x'.repeat(200_000) }),
+  ]);
+  const { client } = clientFor(server.handler);
+  await rejectsWithCode(
+    () => client.fetch('http://origin.example/', { redirect: 'error' }),
+    'REDIRECT_DISALLOWED',
+  );
+  await client.idle();
+  assert.equal(client._deadlines.size, 0);
+  await client.close();
+});
+
+test('decompress:false suppresses profile default Accept-Encoding unless caller sets it', async () => {
+  const customProfile = {
+    name: 'test-profile',
+    headers: [['Accept-Encoding', 'gzip, deflate, br'], ['User-Agent', 'test/1']],
+  };
+  const server = sequenceServer([response({ body: 'one' }), response({ body: 'two' })]);
+  const { client } = clientFor(server.handler, { profile: customProfile, decompress: false });
+
+  await (await client.fetch('http://origin.example/1')).text();
+  assert.equal(server.seen[0].headers.get('accept-encoding'), undefined);
+  assert.equal(server.seen[0].headers.get('user-agent'), 'test/1');
+
+  await (await client.fetch('http://origin.example/2', { headers: { 'Accept-Encoding': 'gzip' } })).text();
+  assert.equal(server.seen[1].headers.get('accept-encoding'), 'gzip');
+  await client.close();
+});
+
+test('new Client validates decoders eagerly at construction time', () => {
+  assert.throws(
+    () => new Client({ decoders: { gzip: (s) => s } }),
+    (e) => e.code === 'HTTP_CONTENT_ENCODING',
+  );
+  assert.throws(
+    () => new Client({ decoders: { br: 'not-a-fn' } }),
+    (e) => e.code === 'HTTP_CONTENT_ENCODING',
+  );
+});
+
+test('Client supports Symbol.asyncDispose and exposes stats observability', async () => {
+  const server = sequenceServer([response({ body: 'ok' }), response({ body: 'two' })]);
+  const { client } = clientFor(server.handler);
+  await (await client.fetch('http://origin.example/1')).text();
+  await (await client.fetch('http://origin.example/2')).text();
+  const s = client.stats;
+  assert.equal(s.pool.hits, 1);
+  assert.equal(s.pool.idle, 1);
+  assert.deepEqual(s.h2, { active: 0, draining: 0, coalesced: 0 });
+  assert.equal(s.tickets.cached, 0);
+  assert.equal(s.retries, 0);
+
+  assert.equal(typeof client[Symbol.asyncDispose], 'function');
+  await client[Symbol.asyncDispose]();
+  await rejectsWithCode(() => client.fetch('http://origin.example/3'), 'POOL_CLOSED');
+});
+
+test('install({ pooled: true }) reuses pooled connections and closes on uninstall', async () => {
+  const before = globalThis.fetch;
+  const server = sequenceServer([response({ body: 'one' }), response({ body: 'two' })]);
+  const net = fakeNetwork(server.handler);
+  const uninstall = install({ connect: net.connect, forceTunnel: true, pooled: true });
+  try {
+    assert.equal(await (await globalThis.fetch('http://origin.example/1')).text(), 'one');
+    assert.equal(await (await globalThis.fetch('http://origin.example/2')).text(), 'two');
+    assert.equal(net.calls.length, 1, 'pooled install must reuse one keep-alive socket');
+  } finally {
+    uninstall();
+  }
+  assert.equal(globalThis.fetch, before);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(net.calls[0].closed, true, 'uninstall must close the shared Client');
+});
+
+test('sendAndReceiveH2 passes maxBodyBytes to h2.request and coalesces concurrent dials via _h2Pending', async () => {
+  const { poolKey } = await import('../src/pool.js');
+  const seenOpts = [];
+  const fakeH2 = {
+    info: { url: 'https://origin.example/', proxied: false, proxy: null, tls: null },
+    canDispatch: () => true,
+    close: async () => {},
+    request: async (opts) => {
+      seenOpts.push(opts);
+      const body = Object.assign(
+        new ReadableStream({
+          start(c) {
+            c.enqueue(utf8('hi'));
+            c.close();
+          },
+        }),
+        { completed: Promise.resolve(true), trailers: Promise.resolve(null) },
+      );
+      return { status: 200, statusText: '', headers: new Headers(), setCookie: [], httpVersion: '2', body };
+    },
+  };
+  const client = new Client({
+    forceTunnel: true,
+    maxBodyBytes: 4096,
+    connect: () => {
+      throw new Error('must not dial while coalescing');
+    },
+  });
+  const key = poolKey({
+    scheme: 'https:',
+    hostname: 'origin.example',
+    port: 443,
+    proxy: null,
+    trust: { mode: 'system' },
+    tls: {},
+  });
+  // Simulate an in-flight cold H2 dial shared by two concurrent requests
+  let resolveDial;
+  client._h2Pending.set(key, new Promise((r) => { resolveDial = r; }));
+  const p1 = client.fetch('https://origin.example/a');
+  const p2 = client.fetch('https://origin.example/b');
+  client._h2.set(key, fakeH2);
+  client._h2conns.add(fakeH2);
+  resolveDial(fakeH2);
+
+  const [r1, r2] = await Promise.all([p1, p2]);
+  assert.equal(await r1.text(), 'hi');
+  assert.equal(await r2.text(), 'hi');
+  assert.equal(seenOpts.length, 2);
+  assert.equal(seenOpts[0].maxBodyBytes, 4096);
+  assert.equal(seenOpts[1].maxBodyBytes, 4096);
+  assert.equal(client.stats.h2.coalesced, 2);
+  await client.close();
 });

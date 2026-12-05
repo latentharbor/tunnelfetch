@@ -217,7 +217,16 @@ test('hex round-trips and rejects odd input', () => {
   const b = fromHex('de:ad be ef');
   assert.equal(toHex(b), 'deadbeef');
   assert.throws(() => fromHex('abc'), /odd-length/);
+  assert.throws(() => fromHex('zzzz'), /invalid hex/);
+  assert.throws(() => fromHex('0g11'), /invalid hex/);
   assert.equal(toHex(new Uint8Array(0)), '');
+});
+
+test('ByteReader handles non-finite or non-positive pullBytes safely', async () => {
+  for (const pullBytes of [Infinity, -Infinity, NaN, 0, -16]) {
+    const r = new ByteReader(byteSourceFrom([utf8('hello')]), pullBytes);
+    assert.equal(latin1(await r.readToEnd()), 'hello', String(pullBytes));
+  }
 });
 
 test('latin1 preserves high bytes that UTF-8 decoding would mangle', () => {
@@ -384,4 +393,28 @@ test('underAllChunkings reports a consistent throw as a throw', async () => {
   };
   const err = await assert.rejects(() => underAllChunkings(bytes, alwaysThrows));
   assert.equal(err, undefined); // assert.rejects resolves undefined; the point is it threw
+});
+
+test('ByteReader.tryTake and PullByteSource avoid stream wrapper overhead', async () => {
+  const chunks = [utf8('hello '), utf8('world')];
+  let idx = 0;
+  let cancelled = false;
+  const r = new ByteReader({
+    async pull() {
+      return idx < chunks.length ? chunks[idx++] : null;
+    },
+    cancel() {
+      cancelled = true;
+    },
+  });
+  assert.equal(r.tryTake(1), null, 'tryTake returns null when buffer is empty');
+  assert.equal(latin1(await r.readExactly(2)), 'he');
+  const sync = r.tryTake(4);
+  assert.ok(sync instanceof Uint8Array);
+  assert.equal(latin1(sync), 'llo ');
+  assert.equal(r.tryTake(1), null, 'next chunk not pulled yet');
+  assert.equal(latin1(await r.readExactly(5)), 'world');
+  assert.equal(await r.readSome(), null);
+  await r.cancel('done');
+  assert.equal(cancelled, true);
 });

@@ -1,14 +1,26 @@
 export { warmup } from "./warmup.js";
 export { CookieJar } from "./client/cookies.js";
-/**
- * A ready-made fetch with default options: no proxy, system trust, one connection per call.
- * Equivalent to httpx.get() versus httpx.Client() — reach for `new Client()` when connection
- * reuse or a cookie jar matters, which for anything crawl-shaped it does.
- *
- * A `connect` function must still be supplied per call (or via `createFetch`) for any request the
- * platform's own fetch cannot serve; see the README for why that is not defaulted.
- */
+export { TicketStore } from "./tls/tickets.js";
+/** Ready-made fetch with default options (creates and closes a Client per call). */
 export const fetch: import("./client.js").FetchLike;
+export type ClientOptions = import("./client.js").ClientOptions;
+export type ClientStats = import("./client.js").ClientStats;
+export type ResponseDetail = import("./client.js").ResponseDetail;
+export type FetchLike = import("./client.js").FetchLike;
+export type TrustConfig = import("./trust/index.js").TrustConfig;
+export type ProxyConfig = import("./proxy/index.js").ProxyConfig;
+export type ConnectFn = import("./proxy/index.js").ConnectFn;
+export type Duplex = import("./proxy/index.js").Duplex;
+export type TlsOptions = import("./tls/connect.js").TlsOptions;
+export type TlsSessionInfo = import("./tls/connect.js").TlsSessionInfo;
+export type ErrorCode = import("./errors.js").ErrorCode;
+export type BodyDecoder = import("./client/decode.js").BodyDecoder;
+export type FingerprintProfile = import("./profiles.js").FingerprintProfile;
+export type DeadlineOptions = import("./util/deadline.js").DeadlineOptions;
+export type PoolOptions = import("./pool.js").PoolOptions;
+export type PoolStats = import("./pool.js").PoolStats;
+export type CookieJarOptions = import("./client/cookies.js").CookieJarOptions;
+export type Cookie = import("./client/cookies.js").Cookie;
 export { Client, createFetch, install } from "./client.js";
 export { ConnectionPool, poolKey } from "./pool.js";
 export { openConnection, targetFromUrl, nativeFetchCanServe } from "./transport.js";

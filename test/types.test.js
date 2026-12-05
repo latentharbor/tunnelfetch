@@ -145,10 +145,10 @@ test('the shipped declarations type-check on their own', async () => {
   //
   // skipLibCheck:false is the whole point — it is the setting that looks at our output.
   const { status, stdout, stderr } = spawnSync(
-    'npx',
-    ['tsc', '--noEmit', '--skipLibCheck', 'false', '--module', 'nodenext',
+    tscBin,
+    ['--noEmit', '--skipLibCheck', 'false', '--module', 'nodenext',
       '--moduleResolution', 'nodenext', '--target', 'es2022', '--strict', 'types/index.d.ts'],
-    { encoding: 'utf8' },
+    { cwd: root, encoding: 'utf8' },
   );
   assert.equal(status, 0,
     `the declarations this package publishes do not type-check:\n${stdout}${stderr}`);

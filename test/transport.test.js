@@ -40,9 +40,12 @@ test('targetFromUrl accepts a URL instance as well as a string', () => {
   assert.equal(targetFromUrl(new URL('http://h.example/')).port, 80);
 });
 
-test('a non-http scheme is refused by name', async () => {
-  const err = await rejectsWithCode(async () => targetFromUrl('ftp://h.example/'), 'CONFIG_INVALID');
-  assert.match(err.message, /ftp:/);
+test('a non-http scheme is refused by name, even with an explicit port', async () => {
+  for (const bad of ['ftp://h.example/', 'ftp://h.example:21/', 'gopher://h.example:70/']) {
+    const err = await rejectsWithCode(async () => targetFromUrl(bad), 'CONFIG_INVALID');
+    assert.match(err.message, /unsupported URL scheme/);
+  }
+  await rejectsWithCode(async () => targetFromUrl('not a valid url'), 'CONFIG_INVALID');
 });
 
 // ------------------------------------------------------------------ delegation rule
@@ -88,6 +91,37 @@ test('forceTunnel disqualifies delegation even when nothing else does', () => {
   const v = nativeFetchCanServe({ forceTunnel: true });
   assert.equal(v.ok, false);
   assert.match(v.reason, /forceTunnel/);
+});
+
+test('client features unsupported by platform fetch disqualify delegation', () => {
+  const ac = new AbortController();
+  const disqualifiers = [
+    { cookies: true },
+    { jar: {} },
+    { timeouts: { idleMs: 1000 } },
+    { maxBodyBytes: 1024 },
+    { decoders: { br: (s) => s } },
+    { decompress: false },
+    { decompress: 'passthrough' },
+    { headerOrder: ['host'] },
+    { profileHeaders: [['user-agent', 'x']] },
+    { http2: false },
+    { signal: ac.signal },
+  ];
+  for (const q of disqualifiers) {
+    assert.equal(nativeFetchCanServe(q).ok, false, JSON.stringify(q));
+  }
+  // Empty / default-valued equivalents remain delegatable.
+  assert.equal(
+    nativeFetchCanServe({
+      timeouts: {},
+      decoders: {},
+      profileHeaders: [],
+      decompress: true,
+      http2: true,
+    }).ok,
+    true,
+  );
 });
 
 // ------------------------------------------------------------------ openConnection, cleartext
@@ -297,4 +331,27 @@ test('omitting status_request while requiring a staple is refused, not left to f
     }),
     'CONFIG_INVALID',
   );
+});
+
+test('IPv6 proxy hostname is bracketed in conn.info.proxy and owned deadlines are disposed on close', async () => {
+  const handler = async ({ reader, write }) => {
+    await readRequestHead(reader);
+    await write('HTTP/1.1 200 OK\r\n\r\n');
+  };
+  const net = fakeNetwork(handler);
+  const conn = await openConnection({
+    url: 'http://origin.example/',
+    connect: net.connect,
+    proxy: 'http://[::1]:8080',
+  });
+  assert.equal(conn.info.proxy, 'http://[::1]:8080');
+  assert.equal(conn.ownsDeadlines, true);
+  let disposed = false;
+  const origDispose = conn.deadlines.dispose.bind(conn.deadlines);
+  conn.deadlines.dispose = () => {
+    disposed = true;
+    origDispose();
+  };
+  await conn.close();
+  assert.equal(disposed, true, 'conn.close() must dispose owned DeadlineController');
 });

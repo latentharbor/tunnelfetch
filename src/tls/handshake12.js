@@ -1,48 +1,11 @@
-// TLS 1.2 client handshake driver.
-//
-// This driver exists for servers that never learned TLS 1.3; it is a fallback, not a peer of
-// handshake.js in importance, but it must meet exactly the same bar: on this runtime nothing
-// below us verifies a tunnelled peer, so every guarantee the caller gets is manufactured here.
-// The negotiable surface is deliberately tiny — ECDHE key exchange and AES-GCM only (see
-// constants.js for the reasoning) — and three refusals are absolute:
-//
-//   * No renegotiation. A HelloRequest at any point is an error, never a trigger. Renegotiation
-//     is the mechanism behind the 2009 prefix-injection MITM (CVE-2009-3555), and a client that
-//     only ever dials out has no legitimate use for it.
-//   * No resumption. We send a throwaway session id (middlebox camouflage, same as 1.3); a
-//     server echoing it announces an abbreviated handshake that skips authentication, which is
-//     not a handshake we are willing to have. Every connection pays for the full flight.
-//   * No ServerKeyExchange, no connection. Without it there is no ephemeral key: the selected
-//     suite would degenerate into static key transport with no forward secrecy, which this
-//     package refuses to implement.
-//
-// Two ordering rules are load-bearing, mirroring the 1.3 driver:
-//
-//   1. The certificate chain is validated by the injected trust layer BEFORE the
-//      ServerKeyExchange signature is checked against the leaf's key, and both happen before any
-//      key material or Finished leaves this side. Signature-then-trust would only prove that
-//      whoever holds the socket also holds a key — no evidence at all.
-//   2. TLS 1.2 signs only client_random || server_random || ServerECDHParams — the ServerHello
-//      and the chosen suite are NOT covered by that signature, only (eventually) by Finished. So
-//      the transcript must be byte-exact at both Finished computations, and when the server
-//      supports extended master secret (RFC 7627) the master secret itself is bound to the
-//      session hash, closing the triple-handshake gap that the plain randoms-based derivation
-//      leaves open. EMS is preferred whenever offered back; a server that declines is accepted,
-//      but the downgrade is reported in info.extendedMasterSecret so callers can see it.
-//
-// The ClientHello/ServerHello preamble lives in connect.js, shared with the 1.3 driver so that
-// one hello can offer both versions; continueTls12 below is everything that happens after the
-// ServerHello routed the connection here. handshakeTls12 remains the single-version entry: it is
-// connectTls with the offer pinned to [TLS 1.2], which keeps the hello free of every 1.3
-// extension exactly as this driver always sent it.
-//
-// Verification is injected rather than imported, for the same reasons as the 1.3 driver: this
-// module holds no trust policy, and the handshake must be replayable offline.
+// TLS 1.2 client handshake driver (ECDHE + AEAD only, no renegotiation, no resumption).
 
-import { TlsError, TlsUnsupportedError, codes, hex8, hex16 } from '../errors.js';
+import { TlsError, TlsUnsupportedError, codes, hex16 } from '../errors.js';
 import {
   CIPHER_NAME,
   EXTENSION,
+  GROUP_NAME,
+  GROUP_PARAMS,
   HANDSHAKE_TYPE,
   SIG_SCHEME,
   TLS12,
@@ -58,34 +21,29 @@ import {
   buildFinished,
   checkAlpn,
   checkFinished,
+  checkServerNameEcho,
+  createTlsSession,
   deriveSharedSecret,
+  describeHandshakeType,
+  expectHandshakeMessage,
   generateKeyShare,
   parseCertificate12,
   parseCertificateStatus,
   parseServerKeyExchangeEcdhe,
   serverKeyExchangeContent,
   verifyHandshakeSignature,
+  verifyPeerSpki,
 } from './handshake-messages.js';
 import { describeSigScheme, rejectUnofferedExtensions } from './extensions.js';
 import { equal } from '../util/bytes.js';
 import { handshakeMessage, vector } from './wire.js';
 import { connectTls } from './connect.js';
 
-const HS_NAME = Object.fromEntries(Object.entries(HANDSHAKE_TYPE).map(([k, v]) => [v, k]));
-
-/** HelloRequest has no entry in HANDSHAKE_TYPE because no other module may ever act on one. */
 const HELLO_REQUEST = 0;
 
-const describeType = (t) => `${hex8(t)} (${HS_NAME[t] ?? 'unknown'})`;
 const describeSuite = (s) => `${hex16(s)}${CIPHER_NAME[s] ? ` (${CIPHER_NAME[s]})` : ''}`;
 
-/**
- * Which authentication family a signature scheme proves. The cipher suite name pins the server
- * certificate's key type (ECDHE_RSA vs ECDHE_ECDSA, with EdDSA folded into the ECDSA family by
- * RFC 8422 s5.10), but the ServerKeyExchange signature does not cover the ServerHello — so this
- * check is the only thing tying the signature algorithm to the suite the server claims to be
- * honouring until Finished lands.
- */
+/** Authentication family per signature scheme (ECDSA/Ed25519 vs RSA/RSA-PSS). */
 const SIG_KIND = {
   [SIG_SCHEME.ecdsa_secp256r1_sha256]: 'ecdsa',
   [SIG_SCHEME.ecdsa_secp384r1_sha384]: 'ecdsa',
@@ -97,49 +55,32 @@ const SIG_KIND = {
   [SIG_SCHEME.rsa_pss_rsae_sha256]: 'rsa',
   [SIG_SCHEME.rsa_pss_rsae_sha384]: 'rsa',
   [SIG_SCHEME.rsa_pss_rsae_sha512]: 'rsa',
+  [SIG_SCHEME.rsa_pss_pss_sha256]: 'rsa',
+  [SIG_SCHEME.rsa_pss_pss_sha384]: 'rsa',
+  [SIG_SCHEME.rsa_pss_pss_sha512]: 'rsa',
 };
 
+const TLS13_ONLY_EXTENSIONS = [
+  EXTENSION.key_share,
+  EXTENSION.psk_key_exchange_modes,
+  EXTENSION.pre_shared_key,
+];
+
 /**
- * The one refusal that must fire regardless of which message was expected. Exported for
- * connect.js, whose ServerHello wait is the earliest point a 1.2 server can spring one.
+ * Refuse HelloRequest at any point in a TLS 1.2 handshake (renegotiation is forbidden).
  * @returns {never}
  */
 export function refuseHelloRequest() {
   throw new TlsError(
     codes.TLS_HANDSHAKE,
-    'server sent HelloRequest; renegotiation is refused. Renegotiation lets a MITM splice an ' +
-      'attacker-controlled prefix onto the authenticated stream (CVE-2009-3555), and this ' +
-      'client has no use for it',
+    'server sent HelloRequest; renegotiation is refused (CVE-2009-3555)',
     { type: HELLO_REQUEST },
   );
 }
 
-/** Demand a specific handshake message, turning every other outcome into a named failure. */
-function expect(msg, type, where) {
-  if (msg === null) {
-    throw new TlsError(
-      codes.TLS_TRUNCATED,
-      `server closed the connection during the handshake while ${where} was expected`,
-      { expected: HS_NAME[type] ?? type },
-    );
-  }
-  if (msg.ccs) {
-    throw new TlsError(codes.TLS_RECORD, `change_cipher_spec arrived where ${where} was expected`, {
-      expected: HS_NAME[type] ?? type,
-    });
-  }
-  if (msg.type === HELLO_REQUEST) refuseHelloRequest();
-  if (msg.type !== type) {
-    throw new TlsError(
-      codes.TLS_HANDSHAKE,
-      `server sent handshake type ${describeType(msg.type)} where ${where} was expected`,
-      { got: msg.type, expected: type },
-    );
-  }
-  return msg;
-}
+const expect12 = (msg, type, where) =>
+  expectHandshakeMessage(msg, type, where, { onHelloRequest: refuseHelloRequest });
 
-/** Demand the server's ChangeCipherSpec, which in 1.2 is a real key-change signal. */
 function expectCcs(msg) {
   if (msg === null) {
     throw new TlsError(
@@ -147,43 +88,33 @@ function expectCcs(msg) {
       'server closed the connection while its ChangeCipherSpec was expected',
     );
   }
-  if (msg.ccs) return;
+  if ('ccs' in msg && msg.ccs) return;
   if (msg.type === HELLO_REQUEST) refuseHelloRequest();
   throw new TlsError(
     codes.TLS_HANDSHAKE,
-    `server sent handshake type ${describeType(msg.type)} where its ChangeCipherSpec was ` +
+    `server sent handshake type ${describeHandshakeType(msg.type)} where its ChangeCipherSpec was ` +
       'expected; a Finished before the key change would arrive unprotected',
     { got: msg.type },
   );
 }
 
-
 /**
- * Run a TLS 1.2 handshake over a byte duplex and return the plaintext duplex above it.
- *
+ * Run a TLS 1.2 handshake over a byte duplex (`options.versions` is pinned to `[TLS12]`).
  * @param {object} args
  * @param {import('./connect.js').ByteDuplex} args.transport
- * @param {string} args.hostname the identity the certificate must prove, and the SNI sent
+ * @param {string} args.hostname
  * @param {import('./handshake.js').VerifyPeer} args.verifyPeer
- *   Must throw to reject. Resolves with the validated leaf; its SPKI is the only key this
- *   handshake will accept a ServerKeyExchange signature from.
- * @param {import('./connect.js').TlsOptions} [args.options] `versions` is ignored: this entry
- *   pins the offer to [TLS 1.2]
+ * @param {import('./connect.js').TlsOptions} [args.options]
  * @param {import('./connect.js').TlsDeps} [args.deps]
  * @returns {Promise<import('./connect.js').TlsSession>}
  */
 export async function handshakeTls12({ transport, hostname, verifyPeer, options = {}, deps = {} }) {
   if (typeof verifyPeer !== 'function') {
-    // Refusing to start is the only safe default. A missing verifier must never read as "skip".
     throw new TlsError(
       codes.CONFIG_INVALID,
       'handshakeTls12 requires a verifyPeer function; there is no unverified mode',
     );
   }
-  // The offer is pinned to [TLS 1.2]: no supported_versions, no key_share, no PSK modes. A
-  // 1.3-capable ClientHello answered by this driver would mean the version dispatch above us
-  // routed wrongly, and the 1.3 downgrade protections (sentinel, supported_versions echo) would
-  // silently not apply — so the offer itself must make that state unrepresentable.
   return connectTls({
     transport,
     hostname,
@@ -194,9 +125,7 @@ export async function handshakeTls12({ transport, hostname, verifyPeer, options 
 }
 
 /**
- * Continue a TLS 1.2 handshake from the ServerHello. Called by connect.js once negotiation
- * routed the connection here; the record layer arrives already pinned to 1.2 semantics and the
- * transcript already runs under the negotiated suite's PRF hash.
+ * Continue a TLS 1.2 handshake from the ServerHello.
  * @param {import('./handshake.js').HandshakeContext} ctx
  * @returns {Promise<import('./connect.js').TlsSession>}
  */
@@ -206,11 +135,7 @@ export async function continueTls12(ctx) {
   const { alpn, groups } = ctx.offer;
   const hash = params.hash;
 
-  // RFC 5246 s7.4.1.3: a server echoing the client's session id is announcing an abbreviated
-  // handshake — ChangeCipherSpec and Finished next, no certificate, keys from a cached master
-  // secret we do not hold. Ours is a throwaway id, so an echo is either a broken cache or an
-  // attempt to skip authentication; the CCS guard below would catch the flight shape anyway,
-  // but naming the cause here beats "change_cipher_spec arrived where Certificate was expected".
+  // Reject abbreviated/resumed TLS 1.2 handshakes.
   if (
     hello.legacySessionId.byteLength > 0 &&
     equal(sh.legacySessionIdEcho, hello.legacySessionId)
@@ -222,37 +147,25 @@ export async function continueTls12(ctx) {
     );
   }
 
-  // RFC 5246 s7.4.1.4: the ServerHello may only carry extensions the ClientHello offered. An
-  // unoffered one (session_ticket is the classic) would commit us to protocol behaviour we do
-  // not implement, so it is refused before any of its semantics can be presumed.
   rejectUnofferedExtensions(sh.extensions, hello.offeredExtensions, 'ServerHello');
 
-  // When the ClientHello offered 1.3 as well, the 1.3-only extensions WERE offered, so the
-  // check above can no longer catch a server echoing them while negotiating 1.2. RFC 8446
-  // s4.1.4 permits key_share in a ServerHello only when 1.3 was selected, and
-  // psk_key_exchange_modes may never appear in one at all; a server that answers the 1.3 half
-  // of the offer while refusing the 1.3 that gives it meaning is confused at best and splicing
-  // two handshakes at worst. (supported_versions cannot reach this driver: negotiateVersion
-  // either routed it to 1.3 or refused it outright.)
-  for (const type of [EXTENSION.key_share, EXTENSION.psk_key_exchange_modes]) {
+  for (const type of TLS13_ONLY_EXTENSIONS) {
     if (sh.extensions.has(type)) {
       throw new TlsError(
         codes.TLS_HANDSHAKE,
-        `server echoed the TLS 1.3-only extension ${hex16(type)} in a ServerHello that ` +
-          'negotiates TLS 1.2',
+        `server echoed the TLS 1.3-only extension ${hex16(type)} in a ServerHello that negotiates TLS 1.2`,
         { extension: type },
       );
     }
   }
 
+  checkServerNameEcho(sh.extensions, 'ServerHello');
+
   const reneg = sh.extensions.get(EXTENSION.renegotiation_info);
   if (reneg && !(reneg.byteLength === 1 && reneg[0] === 0x00)) {
-    // RFC 5746 s3.4: on an initial handshake the server's renegotiated_connection must be
-    // empty. Anything else means the server believes this connection is a renegotiation.
     throw new TlsError(
       codes.TLS_HANDSHAKE,
-      'server sent a non-empty renegotiation_info, treating this connection as a ' +
-        'renegotiation; renegotiation is refused',
+      'server sent a non-empty renegotiation_info, treating this connection as a renegotiation; renegotiation is refused',
       { length: reneg.byteLength },
     );
   }
@@ -267,47 +180,30 @@ export async function continueTls12(ctx) {
   }
   const extendedMasterSecret = emsEcho !== undefined;
 
-  // RFC 6066 s8: a server that intends to send CertificateStatus announces it by echoing
-  // status_request with EMPTY extension_data. The echo is permission to send the message, not a
-  // promise to — a server may echo and then have nothing to staple.
   const statusEcho = sh.extensions.get(EXTENSION.status_request);
   if (statusEcho && statusEcho.byteLength !== 0) {
     throw new TlsError(
       codes.TLS_HANDSHAKE,
-      `status_request in a ServerHello must have empty extension_data (RFC 6066 s8), got ` +
-        `${statusEcho.byteLength} bytes`,
+      `status_request in a ServerHello must have empty extension_data (RFC 6066 s8), got ${statusEcho.byteLength} bytes`,
       { length: statusEcho.byteLength },
     );
   }
 
-  // In 1.2 the ALPN answer lives in the ServerHello — there is no EncryptedExtensions.
   const alpnProtocol = checkAlpn(sh.extensions, alpn, 'ServerHello');
   transcript.update(rawServerHello);
 
   // --- server flight -------------------------------------------------------------------------
-  const certMsg = expect(
-    await record.nextHandshakeMessage(),
-    HANDSHAKE_TYPE.certificate,
-    'Certificate',
-  );
+  const certMsg = expect12(await record.nextHandshakeMessage(), HANDSHAKE_TYPE.certificate, 'Certificate');
   transcript.update(certMsg.raw);
   const chain = parseCertificate12(certMsg.body);
 
   let next = await record.nextHandshakeMessage();
-
-  // CertificateStatus (RFC 6066 s8): the stapled OCSP response, arriving as its own handshake
-  // message immediately after Certificate — TLS 1.2's shape of what 1.3 carries inside the
-  // CertificateEntry. Legal only when the ServerHello echoed status_request; a staple nobody
-  // announced is a message from outside the negotiated protocol and ends the handshake. It is
-  // optional even when announced. The message must be folded into the transcript exactly here,
-  // like every other handshake message, or both Finished computations drift.
   let ocspResponse = null;
-  if (next !== null && !next.ccs && next.type === HANDSHAKE_TYPE.certificate_status) {
+  if (next !== null && !('ccs' in next && next.ccs) && next.type === HANDSHAKE_TYPE.certificate_status) {
     if (statusEcho === undefined) {
       throw new TlsError(
         codes.TLS_HANDSHAKE,
-        'server sent CertificateStatus without echoing status_request in its ServerHello ' +
-          '(RFC 6066 s8 requires the echo first)',
+        'server sent CertificateStatus without echoing status_request in its ServerHello (RFC 6066 s8 requires the echo first)',
       );
     }
     ocspResponse = parseCertificateStatus(next.body, 'CertificateStatus');
@@ -317,13 +213,10 @@ export async function continueTls12(ctx) {
 
   if (
     next !== null &&
-    !next.ccs &&
+    !('ccs' in next && next.ccs) &&
     (next.type === HANDSHAKE_TYPE.certificate_request ||
       next.type === HANDSHAKE_TYPE.server_hello_done)
   ) {
-    // The flight skipped straight past ServerKeyExchange. For every suite this package offers
-    // that message carries the ephemeral key, so its absence is not a variant — it is the
-    // server trying to run the suite as static key transport.
     throw new TlsError(
       codes.TLS_HANDSHAKE,
       `server omitted ServerKeyExchange under ${describeSuite(suite)}. Every suite this ` +
@@ -332,29 +225,32 @@ export async function continueTls12(ctx) {
       { cipherSuite: suite, got: next.type },
     );
   }
-  const skeMsg = expect(next, HANDSHAKE_TYPE.server_key_exchange, 'ServerKeyExchange');
+  const skeMsg = expect12(next, HANDSHAKE_TYPE.server_key_exchange, 'ServerKeyExchange');
   transcript.update(skeMsg.raw);
   const ske = parseServerKeyExchangeEcdhe(skeMsg.body);
+  if (GROUP_PARAMS[ske.group]?.kind === 'hybrid') {
+    throw new TlsUnsupportedError(
+      codes.TLS_GROUP_UNSUPPORTED,
+      `server selected hybrid group ${hex16(ske.group)} (${GROUP_NAME[ske.group] ?? 'unknown'}) in TLS 1.2 ServerKeyExchange; hybrid groups are TLS 1.3 only`,
+      { group: ske.group },
+    );
+  }
   if (!groups.includes(ske.group)) {
     throw new TlsError(
       codes.TLS_HANDSHAKE,
-      `server chose group ${hex16(ske.group)} in ServerKeyExchange, which was not offered in ` +
-        'supported_groups',
+      `server chose group ${hex16(ske.group)} in ServerKeyExchange, which was not offered in supported_groups`,
       { group: ske.group },
     );
   }
 
   let certificateRequested = false;
   next = await record.nextHandshakeMessage();
-  if (next !== null && !next.ccs && next.type === HANDSHAKE_TYPE.certificate_request) {
-    // We hold no client certificate, so the body's demands are irrelevant — the answer is an
-    // empty Certificate in the client flight either way (RFC 5246 s7.4.6) — but the message
-    // still has to be remembered and folded into the transcript at this exact point.
+  if (next !== null && !('ccs' in next && next.ccs) && next.type === HANDSHAKE_TYPE.certificate_request) {
     certificateRequested = true;
     transcript.update(next.raw);
     next = await record.nextHandshakeMessage();
   }
-  const done = expect(next, HANDSHAKE_TYPE.server_hello_done, 'ServerHelloDone');
+  const done = expect12(next, HANDSHAKE_TYPE.server_hello_done, 'ServerHelloDone');
   if (done.body.byteLength !== 0) {
     throw new TlsError(
       codes.TLS_HANDSHAKE,
@@ -364,28 +260,14 @@ export async function continueTls12(ctx) {
   }
   transcript.update(done.raw);
 
-  // --- trust, then the ServerKeyExchange signature -------------------------------------------
-  // Trust first. The signature check below is only meaningful once the key performing it has
-  // been tied by the trust layer to a chain we accept for this hostname; done the other way
-  // round it merely proves that whoever holds the socket also holds a key, which is no evidence
-  // at all. Nothing of ours — no key share, no Finished — has been sent yet, so a failure here
-  // leaks nothing but the ClientHello.
-  const peer = await verifyPeer(chain, hostname, { ocspResponse });
-  const spki = peer?.spki?.spkiDer;
-  if (!spki) {
-    throw new TlsError(
-      codes.CONFIG_INVALID,
-      'verifyPeer must resolve with the validated leaf certificate, including spki.spkiDer',
-    );
-  }
+  // --- trust, then ServerKeyExchange signature -----------------------------------------------
+  const { peer, spki } = await verifyPeerSpki(verifyPeer, chain, hostname, ocspResponse);
 
   const scheme = ske.signatureAlgorithm;
   if (!hello.offeredSigSchemes.includes(scheme)) {
-    // RFC 5246 s7.4.3: the server must sign with an algorithm from our signature_algorithms.
     throw new TlsUnsupportedError(
       codes.TLS_SIGALG_UNSUPPORTED,
-      `server signed ServerKeyExchange with ${describeSigScheme(scheme)}, which was not ` +
-        'offered in signature_algorithms',
+      `server signed ServerKeyExchange with ${describeSigScheme(scheme)}, which was not offered in signature_algorithms`,
       { scheme },
     );
   }
@@ -397,9 +279,6 @@ export async function continueTls12(ctx) {
       { cipherSuite: suite, scheme },
     );
   }
-  // The signature goes to verifyHandshakeSignature in the form it arrived in. That function owns
-  // the DER-to-P1363 conversion for ECDSA, so both handshake drivers share one implementation of
-  // it — converting here as well would hand it an already-converted signature to re-parse.
   await verifyHandshakeSignature({
     scheme,
     spki,
@@ -407,17 +286,12 @@ export async function continueTls12(ctx) {
     content: serverKeyExchangeContent(hello.clientRandom, sh.random, ske.signedParams),
   });
 
-  // --- key exchange --------------------------------------------------------------------------
-  // The server's point is validated (length, uncompressed form, on-curve via the WebCrypto
-  // import) before anything of ours goes on the wire.
+  // --- key exchange & client flight ----------------------------------------------------------
   const share = await generateKeyShare(ske.group, deps);
   const preMaster = await deriveSharedSecret(ske.group, share.privateKey, ske.publicKey);
 
-  // --- client flight -------------------------------------------------------------------------
   const clientFlight = [];
   if (certificateRequested) {
-    // RFC 5246 s7.4.6: no credentials means a Certificate message with an empty
-    // certificate_list — and, because the list is empty, no CertificateVerify afterwards.
     const empty = handshakeMessage(HANDSHAKE_TYPE.certificate, vector(3, new Uint8Array(0)));
     clientFlight.push(empty);
     transcript.update(empty);
@@ -427,39 +301,15 @@ export async function continueTls12(ctx) {
   transcript.update(cke);
   await record.writeHandshake(clientFlight);
 
-  // RFC 7627: with EMS the master secret is bound to the session hash — the transcript through
-  // ClientKeyExchange, hashed right here, before Finished joins it — so it cannot be replayed
-  // onto a different handshake (the triple-handshake attack). Without the extension the RFC 5246
-  // derivation over the two randoms is all there is; that acceptance is recorded in
-  // info.extendedMasterSecret rather than hidden.
   const master = extendedMasterSecret
     ? await extendedMasterSecret12(hash, preMaster, await transcript.hash())
     : await masterSecret12(hash, preMaster, hello.clientRandom, sh.random);
 
-  // RFC 5246 s6.3 puts MAC keys first in the key_block, but AEAD suites have none — a stray
-  // MAC-key slot would silently shift every later slice into the wrong bytes, so the layout is
-  // asserted rather than trusted.
   const kb = await keyBlock12(hash, master, hello.clientRandom, sh.random, {
     keyLen: params.keyLen,
     fixedIvLen: params.fixedIvLen,
   });
-  if (
-    kb.clientWriteMacKey !== undefined ||
-    kb.clientWriteKey.byteLength !== params.keyLen ||
-    kb.serverWriteKey.byteLength !== params.keyLen ||
-    kb.clientWriteIv.byteLength !== params.fixedIvLen ||
-    kb.serverWriteIv.byteLength !== params.fixedIvLen
-  ) {
-    throw new TlsError(
-      codes.CONFIG_INVALID,
-      'key_block layout is wrong for an AEAD suite; a MAC-key slot would shift every slice',
-      { cipherSuite: suite },
-    );
-  }
 
-  // Our ChangeCipherSpec, then Finished under the new keys. The verify_data covers everything
-  // through ClientKeyExchange; the Finished message itself then joins the transcript because
-  // the server's Finished must cover ours (RFC 5246 s7.4.9).
   await record.writeChangeCipherSpec();
   await record.setSendKeys({ cipher: suite, key: kb.clientWriteKey, iv: kb.clientWriteIv });
   const finished = buildFinished(
@@ -468,40 +318,21 @@ export async function continueTls12(ctx) {
   transcript.update(finished);
   await record.writeHandshake([finished]);
 
-  // --- server ChangeCipherSpec and Finished --------------------------------------------------
-  // The {ccs: true} event is the record layer telling us the peer switched keys — a real
-  // signal in 1.2, unlike the 1.3 compatibility noise — and receive keys are installed only in
-  // response to it. The record layer separately guarantees no handshake message spans the
-  // change and that a second CCS (renegotiation's opening move) is fatal.
+  // --- server ChangeCipherSpec & Finished ----------------------------------------------------
   expectCcs(await record.nextHandshakeMessage());
   await record.setReceiveKeys({ cipher: suite, key: kb.serverWriteKey, iv: kb.serverWriteIv });
 
-  const sf = expect(await record.nextHandshakeMessage(), HANDSHAKE_TYPE.finished, 'server Finished');
+  const sf = expect12(await record.nextHandshakeMessage(), HANDSHAKE_TYPE.finished, 'server Finished');
   checkFinished(sf.body, await verifyData12(hash, master, 'server finished', await transcript.hash()));
 
   record.markHandshakeComplete();
-  // Lazy for the same reasons as the 1.3 driver: direct record-layer consumers never need the
-  // platform-stream wrappers, and the warmup replay runs where constructing them is forbidden.
-  let duplex = null;
-  const lazyDuplex = () => (duplex ??= record.plaintextDuplex());
-  return {
-    get readable() {
-      return lazyDuplex().readable;
-    },
-    get writable() {
-      return lazyDuplex().writable;
-    },
-    record,
-    peer,
-    info: {
-      version: TLS12,
-      cipherSuite: suite,
-      group: ske.group,
-      alpnProtocol: alpnProtocol ?? null,
-      certificateRequested,
-      extendedMasterSecret,
-      hostname,
-    },
-    close: () => record.close(),
-  };
+  return createTlsSession(record, peer, {
+    version: TLS12,
+    cipherSuite: suite,
+    group: ske.group,
+    alpnProtocol: alpnProtocol ?? null,
+    certificateRequested,
+    extendedMasterSecret,
+    hostname,
+  });
 }

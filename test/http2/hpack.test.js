@@ -165,3 +165,41 @@ test('a decoded header list over the self-protection limit is refused (decompres
 test('the advertised default table size is the RFC default', () => {
   assert.equal(DEFAULT_HEADER_TABLE_SIZE, 4096);
 });
+
+test('HPACK decodes opaque non-UTF-8 octets 1:1 via latin1 and sizes dynamic entries by exact wire octets', () => {
+  // Literal with incremental indexing, new name "x-o" (3 bytes) and value 0x80 0xfe 0xff (3 bytes).
+  // Exact entry size = 3 + 3 + 32 = 38 bytes. Under UTF-8 replacement it could corrupt octets.
+  const d = new HpackDecoder({ maxTableSize: 76 }); // fits exactly two 38-byte entries
+  const block1 = Uint8Array.from([0x40, 3, 0x78, 0x2d, 0x6f, 3, 0x80, 0xfe, 0xff]);
+  const block2 = Uint8Array.from([0x40, 3, 0x78, 0x2d, 0x70, 3, 0x81, 0xfd, 0xfe]);
+  const r1 = d.decode(block1);
+  assert.deepEqual(r1, [['x-o', '\x80\xfe\xff']]);
+  assert.equal(d.dynamicLength, 1);
+  const r2 = d.decode(block2);
+  assert.deepEqual(r2, [['x-p', '\x81\xfd\xfe']]);
+  assert.equal(d.dynamicLength, 2, 'exact 38+38=76 octet sizing must keep both entries without premature eviction');
+});
+
+test('HPACK dynamic table ring buffer grows cleanly beyond 16 entries and evicts oldest first', () => {
+  const d = new HpackDecoder({ maxTableSize: 4096 });
+  for (let i = 0; i < 40; i++) {
+    const name = `x-h${String(i).padStart(2, '0')}`;
+    const val = `v${i}`;
+    d.decode(encodeHeaderBlock([{ name, value: val, indexing: 'incremental' }]));
+  }
+  assert.equal(d.dynamicLength, 40);
+  // Index 62 is newest (x-h39), index 62+39=101 is oldest (x-h00).
+  assert.deepEqual(d.decode(Uint8Array.of(0x80 | 62)), [['x-h39', 'v39']]);
+  assert.deepEqual(d.decode(Uint8Array.of(0x80 | 101)), [['x-h00', 'v0']]);
+});
+
+test('encodeHeaderBlock emits Dynamic Table Size Update prefixes when requested', () => {
+  const block = encodeHeaderBlock(
+    [{ name: ':method', value: 'GET' }],
+    { tableSizeUpdates: [0, 256] },
+  );
+  assert.equal(block[0], 0x20, 'first size update to 0');
+  const d = new HpackDecoder({ maxTableSize: 4096 });
+  assert.deepEqual(d.decode(block), [[':method', 'GET']]);
+  assert.equal(d._maxSize, 256);
+});

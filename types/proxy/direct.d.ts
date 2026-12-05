@@ -5,10 +5,7 @@
  * @property {AbortSignal} [signal]
  */
 /**
- * Dial the target itself. Resolves with the raw socket duplex; a refused or failed dial throws
- * ProxyError (PROXY_UNREACHABLE) quoting the runtime's own message, which is the best
- * diagnostic a caller will get.
- *
+ * Dial `target` directly with `secureTransport: 'off'`.
  * @param {DirectOptions} args
  * @returns {Promise<import('./index.js').Duplex>}
  */

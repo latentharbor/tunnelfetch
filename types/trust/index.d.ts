@@ -3,10 +3,9 @@
  * @typedef {string | Uint8Array} AnchorInput
  */
 /**
- * Revocation policy, for the modes that validate chains. Checking is via stapled OCSP only, so
- * the knob decides what a MISSING staple means: `'staple'` (the default) tolerates absence but
- * fully verifies any staple that is present; `'require-staple'` makes absence OCSP_REQUIRED.
- * A verified `revoked` or `unknown` verdict is fatal under both — no value ignores it.
+ * Revocation policy for verifying modes: `'staple'` tolerates missing staples (unless the leaf
+ * asserts RFC 7633 Must-Staple) while verifying any staple present; `'require-staple'` requires
+ * a valid staple on every handshake. Verified `revoked`/`unknown` verdicts are always fatal.
  * @typedef {'staple' | 'require-staple'} RevocationPolicy
  */
 /**
@@ -14,44 +13,33 @@
  * @typedef {{ mode?: 'system', revocation?: RevocationPolicy }} SystemTrust
  */
 /**
- * Verify against exactly these anchors and nothing else. The bundled store is not consulted.
+ * Verify against exactly these anchors and nothing else.
  * @typedef {{ mode: 'anchors', anchors: AnchorInput[],
  *             revocation?: RevocationPolicy }} AnchorsTrust
  */
 /**
- * Full path validation, plus a requirement that some certificate in the accepted path (or its
- * anchor) match one of `pins`. Pins are `sha256/` followed by the base64 SHA-256 of a
- * SubjectPublicKeyInfo, the same spelling HPKP used.
+ * Full path validation plus an SPKI SHA-256 pin match on the validated path or its anchor.
  * @typedef {{ mode: 'pinned', pins: string[], anchors?: AnchorInput[],
  *             revocation?: RevocationPolicy }} PinnedTrust
  */
 /**
- * No path validation at all. `insecureAcceptAnyCertificate` is mandatory and must be `true`, so
- * that this mode can never be reached by a typo in `mode`. Supplying `pins` turns it into
- * pin-only trust: no chain is built, but a pin must still match. `revocation` is refused here:
- * without a validated issuer there is no trusted key to verify a staple against, so the check
- * cannot be performed honestly and pretending otherwise would be worse.
+ * No path validation. Requires `insecureAcceptAnyCertificate: true`. Optional `pins` checks
+ * pin-only trust against the leaf certificate's SPKI (never unverified chain certificates).
  * @typedef {{ mode: 'none', insecureAcceptAnyCertificate: true, pins?: string[] }} NoTrust
  */
 /**
- * Caller-supplied policy. Returning normally accepts the chain; throwing rejects it. The third
- * argument carries the peer's stapled OCSP response (DER, or null) so a custom policy can judge
- * revocation itself — `verifyOcspStaple` is exported for exactly that.
+ * Caller-supplied policy callback. Returning accepts; throwing rejects.
  * @typedef {{ mode: 'custom',
  *             verify: (chain: ParsedCertificate[], hostname: string,
  *                      details?: { ocspResponse: Uint8Array | null })
  *               => void | Promise<void> }} CustomTrust
  */
 /**
- * The `verify=` knob, in httpx's spirit. Written as a discriminated union so that a TypeScript
- * caller cannot ask for pinning without pins, or reach `mode: 'none'` without spelling out the
- * flag that says they meant it — both of which are otherwise runtime errors discovered in
- * production rather than compile errors discovered while typing.
+ * Discriminated trust policy union.
  * @typedef {SystemTrust | AnchorsTrust | PinnedTrust | NoTrust | CustomTrust} TrustConfig
  */
 /**
- * A parsed certificate, as returned by `parseCertificate`. Only the members other layers rely on
- * are named here; the object carries the full parse.
+ * A parsed certificate returned by `verifyChain`.
  * @typedef {object} ParsedCertificate
  * @property {Uint8Array} der the original bytes, never re-encoded
  * @property {Uint8Array} tbsBytes exact TBSCertificate slice the signature covers
@@ -66,13 +54,12 @@
  * Verify a TLS-delivered certificate chain for `hostname`.
  *
  * @param {object} opts
- * @param {Uint8Array[]} opts.chain DER certificates, leaf first, as the peer sent them
+ * @param {Uint8Array[]} opts.chain DER certificates, leaf first
  * @param {string} opts.hostname identity from the request URL (DNS name or IP literal)
- * @param {TrustConfig} [opts.trust] the verification policy; defaults to the bundled roots
- * @param {number} [opts.now] epoch ms, for tests and for callers with a better clock
- * @param {Uint8Array | null} [opts.ocspResponse] the peer's stapled DER OCSPResponse, when the
- *   handshake carried one; judged under `trust.revocation` (see the policy comment above)
- * @returns {Promise<ParsedCertificate>} the parsed leaf. Every other outcome throws.
+ * @param {TrustConfig} [opts.trust] verification policy (defaults to bundled roots)
+ * @param {number} [opts.now] epoch ms
+ * @param {Uint8Array | null} [opts.ocspResponse] stapled DER OCSPResponse, if present
+ * @returns {Promise<ParsedCertificate>} parsed leaf certificate; every failure throws
  */
 export function verifyChain({ chain, hostname, trust, now, ocspResponse, }: {
     chain: Uint8Array[];
@@ -87,10 +74,9 @@ export { matchesIdentity } from "./name.js";
  */
 export type AnchorInput = string | Uint8Array;
 /**
- * Revocation policy, for the modes that validate chains. Checking is via stapled OCSP only, so
- * the knob decides what a MISSING staple means: `'staple'` (the default) tolerates absence but
- * fully verifies any staple that is present; `'require-staple'` makes absence OCSP_REQUIRED.
- * A verified `revoked` or `unknown` verdict is fatal under both — no value ignores it.
+ * Revocation policy for verifying modes: `'staple'` tolerates missing staples (unless the leaf
+ * asserts RFC 7633 Must-Staple) while verifying any staple present; `'require-staple'` requires
+ * a valid staple on every handshake. Verified `revoked`/`unknown` verdicts are always fatal.
  */
 export type RevocationPolicy = "staple" | "require-staple";
 /**
@@ -101,7 +87,7 @@ export type SystemTrust = {
     revocation?: RevocationPolicy;
 };
 /**
- * Verify against exactly these anchors and nothing else. The bundled store is not consulted.
+ * Verify against exactly these anchors and nothing else.
  */
 export type AnchorsTrust = {
     mode: "anchors";
@@ -109,9 +95,7 @@ export type AnchorsTrust = {
     revocation?: RevocationPolicy;
 };
 /**
- * Full path validation, plus a requirement that some certificate in the accepted path (or its
- * anchor) match one of `pins`. Pins are `sha256/` followed by the base64 SHA-256 of a
- * SubjectPublicKeyInfo, the same spelling HPKP used.
+ * Full path validation plus an SPKI SHA-256 pin match on the validated path or its anchor.
  */
 export type PinnedTrust = {
     mode: "pinned";
@@ -120,11 +104,8 @@ export type PinnedTrust = {
     revocation?: RevocationPolicy;
 };
 /**
- * No path validation at all. `insecureAcceptAnyCertificate` is mandatory and must be `true`, so
- * that this mode can never be reached by a typo in `mode`. Supplying `pins` turns it into
- * pin-only trust: no chain is built, but a pin must still match. `revocation` is refused here:
- * without a validated issuer there is no trusted key to verify a staple against, so the check
- * cannot be performed honestly and pretending otherwise would be worse.
+ * No path validation. Requires `insecureAcceptAnyCertificate: true`. Optional `pins` checks
+ * pin-only trust against the leaf certificate's SPKI (never unverified chain certificates).
  */
 export type NoTrust = {
     mode: "none";
@@ -132,9 +113,7 @@ export type NoTrust = {
     pins?: string[];
 };
 /**
- * Caller-supplied policy. Returning normally accepts the chain; throwing rejects it. The third
- * argument carries the peer's stapled OCSP response (DER, or null) so a custom policy can judge
- * revocation itself — `verifyOcspStaple` is exported for exactly that.
+ * Caller-supplied policy callback. Returning accepts; throwing rejects.
  */
 export type CustomTrust = {
     mode: "custom";
@@ -143,15 +122,11 @@ export type CustomTrust = {
     }) => void | Promise<void>;
 };
 /**
- * The `verify=` knob, in httpx's spirit. Written as a discriminated union so that a TypeScript
- * caller cannot ask for pinning without pins, or reach `mode: 'none'` without spelling out the
- * flag that says they meant it — both of which are otherwise runtime errors discovered in
- * production rather than compile errors discovered while typing.
+ * Discriminated trust policy union.
  */
 export type TrustConfig = SystemTrust | AnchorsTrust | PinnedTrust | NoTrust | CustomTrust;
 /**
- * A parsed certificate, as returned by `parseCertificate`. Only the members other layers rely on
- * are named here; the object carries the full parse.
+ * A parsed certificate returned by `verifyChain`.
  */
 export type ParsedCertificate = {
     /**

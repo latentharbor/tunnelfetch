@@ -2,7 +2,36 @@
 // bad input is only useful if it still accepts every legitimate shape, and it is easy to write
 // one that does the first without the second.
 
-import { Client, createFetch, install, verifyChain } from '../../types/index.js';
+import {
+  Client,
+  TicketStore,
+  createFetch,
+  install,
+  verifyChain,
+  type ClientOptions,
+  type TrustConfig,
+  type ProxyConfig,
+  type FingerprintProfile,
+  type ErrorCode,
+  type ResponseDetail,
+} from '../../types/index.js';
+
+const opts: ClientOptions = {
+  tickets: new TicketStore(),
+  http2ConnectionWindow: 15_728_640,
+  http2HeadersPriority: { exclusive: true, streamDependency: 0, weight: 255 },
+};
+const client = new Client(opts);
+const _stats = client.stats;
+const _code: ErrorCode = 'LIMIT_BODY';
+void (_stats && _code);
+let _trust: TrustConfig | undefined;
+let _proxy: ProxyConfig | undefined;
+let _profile: FingerprintProfile | undefined;
+let _detail: ResponseDetail | undefined;
+void (_trust || _proxy || _profile || _detail);
+const undoPooled: () => void = install({ pooled: true });
+void undoPooled;
 
 new Client({ trust: { mode: 'system' } });
 new Client({}); // trust is optional and defaults to the bundled roots

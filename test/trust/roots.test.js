@@ -25,10 +25,14 @@ const meta = { source: 'file:fixture.pem', retrievedAt: '2026-07-31' };
 async function importGenerated(pemText) {
   const dir = mkdtempSync(join(tmpdir(), 'tunnelfetch-roots-'));
   const { code, count } = buildModuleSource(pemText, meta);
-  // the generated module imports ../util/bytes.js, so mirror the src layout
+  // the generated module imports ../util/bytes.js and ./x509.js, so mirror the src layout
   const file = join(dir, 'trust-roots.mjs');
-  writeFileSync(file, code.replace("'../util/bytes.js'",
-    JSON.stringify(pathToFileURL(join(process.cwd(), 'src/util/bytes.js')).href)));
+  writeFileSync(
+    file,
+    code
+      .replace("'../util/bytes.js'", JSON.stringify(pathToFileURL(join(process.cwd(), 'src/util/bytes.js')).href))
+      .replace("'./x509.js'", JSON.stringify(pathToFileURL(join(process.cwd(), 'src/trust/x509.js')).href)),
+  );
   return { mod: await import(pathToFileURL(file).href), count };
 }
 
@@ -104,4 +108,22 @@ test('the checked-in store is coherent: fully populated with provenance, or loud
   }
   // Either way, our test fixture root is not in it.
   assert.deepEqual(await mod.systemAnchors.forIssuer(parseCertificate(fx.root.der).subject.bytes), []);
+});
+
+test('bundled systemAnchors.forIssuer is synchronous and memoizes unpacked anchors', async () => {
+  const { systemAnchors } = await import('../../src/trust/roots.js');
+  const unknown = systemAnchors.forIssuer(parseCertificate(fx.root.der).subject.bytes);
+  assert.ok(Array.isArray(unknown), 'forIssuer must return synchronously without a Promise');
+  assert.deepEqual(unknown, []);
+
+  // Look up a known root DN from the bundled store (ISRG Root X1) and verify memoization.
+  const isrgDn = Buffer.from(
+    'ME8xCzAJBgNVBAYTAlVTMSkwJwYDVQQKEyBJbnRlcm5ldCBTZWN1cml0eSBSZXNlYXJjaCBHcm91cDEVMBMGA1UEAxMMSVNSRyBSb290IFgx',
+    'base64',
+  );
+  const first = systemAnchors.forIssuer(new Uint8Array(isrgDn));
+  const second = systemAnchors.forIssuer(new Uint8Array(isrgDn));
+  assert.ok(Array.isArray(first) && first.length === 1);
+  assert.equal(first[0], second[0], 'unpacked anchor must be memoized across lookups');
+  assert.ok(first[0].spki && first[0].spki.spkiDer instanceof Uint8Array);
 });

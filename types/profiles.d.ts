@@ -1,11 +1,8 @@
 /**
- * Fold a profile into a Client's options, and refuse an identity that cannot be honoured.
- *
- * Explicit options WIN over the profile: a caller who names a field meant to name it, and silently
- * overriding them would make the profile impossible to adjust. The profile fills what was not said.
- *
- * @param {object} options as given to the Client
- * @returns {object} options with the profile folded in
+ * Fold a profile into Client options, failing closed if any declared requirement is unmet.
+ * Explicit caller options always win over profile defaults.
+ * @param {object} options
+ * @returns {object}
  */
 export function applyProfile(options: object): object;
 /**
@@ -13,27 +10,29 @@ export function applyProfile(options: object): object;
  * @property {string} name
  * @property {object} [tls] merged into `tls`
  * @property {readonly string[]} [headerOrder]
- * @property {Array<[number, number]>} [http2Settings]
- * @property {string[]} [http2PseudoHeaderOrder]
- * @property {Record<string, string>} [http2HpackIndexing]
- * @property {Array<[string, string]>} [headers] default request headers, in order
- * @property {string[]} [requires] capabilities the caller must inject for this identity to be
- *   honest: `'cipher:chacha20'`, `'group:x25519mlkem768'`, `'decoder:br'`, `'decoder:zstd'`
+ * @property {readonly (readonly [number, number])[]} [http2Settings]
+ * @property {number} [http2ConnectionWindow]
+ * @property {readonly string[]} [http2PseudoHeaderOrder]
+ * @property {Readonly<Record<string, 'incremental' | 'without' | 'never'>>} [http2HpackIndexing]
+ * @property {Readonly<{ exclusive: boolean, streamDependency: number, weight: number }>} [http2HeadersPriority]
+ * @property {readonly (readonly [string, string])[]} [headers] default request headers, in order
+ * @property {Readonly<Record<string, unknown>>} [ciphers] bundled cipher implementations
+ * @property {Readonly<Record<string, unknown>>} [groups] bundled key-exchange implementations
+ * @property {Readonly<Record<string, unknown>>} [decoders] bundled content-encoding decoders
+ * @property {readonly string[]} [requires] capabilities required for this identity
+ *   (`'cipher:chacha20'`, `'group:x25519mlkem768'`, `'decoder:br'`, `'decoder:zstd'`)
  */
-/**
- * curl 8.21.0 / OpenSSL 3.6.3. Complete: every layer was captured, and everything it offers is
- * something this package can actually perform. This is the default identity.
- */
+/** curl 8.21.0 / OpenSSL 3.6.3 captured profile (default identity). */
 export const curl: Readonly<{
     name: "curl/8.21.0";
     tls: Readonly<{
-        alpn: string[];
+        alpn: readonly string[];
         extensionOrder: readonly number[];
         grease: false;
     }>;
     headerOrder: readonly string[];
-    headers: readonly string[][];
-    http2Settings: readonly number[][];
+    headers: readonly (readonly string[])[];
+    http2Settings: readonly (readonly number[])[];
     http2PseudoHeaderOrder: readonly string[];
     http2HpackIndexing: Readonly<{
         ':path': "without";
@@ -41,22 +40,9 @@ export const curl: Readonly<{
     requires: readonly never[];
 }>;
 /**
- * Chromium, TLS layer captured off the wire.
- *
- * INCOMPLETE ON PURPOSE, and it refuses to be used as though it were not. Two things are missing
- * and neither can be papered over:
- *
- *   * Chromium offers TLS_CHACHA20_POLY1305_SHA256 and the X25519MLKEM768 group, and this package
- *     implements neither. A ClientHello is an OFFER: a server may take either, and a client that
- *     then cannot complete the handshake has traded a fingerprint mismatch for a dead connection.
- *     Both are reachable by injection, which is why they are listed in `requires` rather than
- *     silently dropped.
- *   * Chromium's HTTP/2 preface was not captured — capturing it needs a TLS server the browser
- *     will trust, which is a different exercise. So this profile carries no h2 layer, and using it
- *     with HTTP/2 enabled would produce a Chromium ClientHello above a curl h2 preface: precisely
- *     the split identity a profile exists to prevent.
- *
- * `applyProfile` refuses both cases with a message naming what is missing.
+ * Chrome 150 captured profile declaration (TLS, HTTP/2, headers).
+ * Requires ChaCha20, X25519MLKEM768, brotli, and zstd — supply them via options or import the
+ * self-contained profile from `tunnelfetch/profile/chrome`.
  */
 export const chrome: Readonly<{
     name: "chrome/150";
@@ -65,11 +51,11 @@ export const chrome: Readonly<{
         groups: readonly number[];
         offerGroups: readonly number[];
         sigSchemes: readonly number[];
-        alpn: string[];
+        alpn: readonly string[];
         extensionOrder: "shuffle";
         grease: true;
     }>;
-    http2Settings: readonly number[][];
+    http2Settings: readonly (readonly number[])[];
     http2ConnectionWindow: number;
     http2HpackIndexing: Readonly<{
         ':path': "without";
@@ -81,7 +67,7 @@ export const chrome: Readonly<{
     }>;
     http2PseudoHeaderOrder: readonly string[];
     headerOrder: readonly string[];
-    headers: readonly string[][];
+    headers: readonly (readonly string[])[];
     requires: readonly string[];
 }>;
 /** @type {Record<string, FingerprintProfile>} */
@@ -93,16 +79,34 @@ export type FingerprintProfile = {
      */
     tls?: object | undefined;
     headerOrder?: readonly string[] | undefined;
-    http2Settings?: [number, number][] | undefined;
-    http2PseudoHeaderOrder?: string[] | undefined;
-    http2HpackIndexing?: Record<string, string> | undefined;
+    http2Settings?: readonly (readonly [number, number])[] | undefined;
+    http2ConnectionWindow?: number | undefined;
+    http2PseudoHeaderOrder?: readonly string[] | undefined;
+    http2HpackIndexing?: Readonly<Record<string, "without" | "incremental" | "never">> | undefined;
+    http2HeadersPriority?: Readonly<{
+        exclusive: boolean;
+        streamDependency: number;
+        weight: number;
+    }> | undefined;
     /**
      * default request headers, in order
      */
-    headers?: [string, string][] | undefined;
+    headers?: readonly (readonly [string, string])[] | undefined;
     /**
-     * capabilities the caller must inject for this identity to be
-     * honest: `'cipher:chacha20'`, `'group:x25519mlkem768'`, `'decoder:br'`, `'decoder:zstd'`
+     * bundled cipher implementations
      */
-    requires?: string[] | undefined;
+    ciphers?: Readonly<Record<string, unknown>> | undefined;
+    /**
+     * bundled key-exchange implementations
+     */
+    groups?: Readonly<Record<string, unknown>> | undefined;
+    /**
+     * bundled content-encoding decoders
+     */
+    decoders?: Readonly<Record<string, unknown>> | undefined;
+    /**
+     * capabilities required for this identity
+     * (`'cipher:chacha20'`, `'group:x25519mlkem768'`, `'decoder:br'`, `'decoder:zstd'`)
+     */
+    requires?: readonly string[] | undefined;
 };

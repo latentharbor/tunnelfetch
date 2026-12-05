@@ -4,7 +4,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { rejectsWithCode } from '../_harness.js';
 import { codes } from '../../src/errors.js';
-import { matchesIdentity, parseIp, dnsWithinSubtree, ipWithinSubtree } from '../../src/trust/name.js';
+import {
+  matchesIdentity, parseIp, dnsWithinSubtree, dnsExcludedBySubtree, ipWithinSubtree,
+} from '../../src/trust/name.js';
 import { parseCertificate } from '../../src/trust/x509.js';
 import { makeCert, ip4 } from './_certs.js';
 
@@ -138,4 +140,36 @@ test('ipWithinSubtree: masked comparison, family must agree', () => {
   const all = ip4('255.255.255.255');
   assert.equal(ipWithinSubtree(ip4('192.0.2.1'), ip4('192.0.2.1'), all), true);
   assert.equal(ipWithinSubtree(ip4('192.0.2.2'), ip4('192.0.2.1'), all), false);
+});
+
+test('hostname normalization rejects trailing-dot IPv4, double dots, bracketed IPv4, wildcards, and non-LDH', async () => {
+  const cert = certWith({ dns: ['127.0.0.1', 'example.test', '.example.test', '*.example.test'] });
+  assert.equal(parseIp('[127.0.0.1]'), null);
+  for (const bad of [
+    '127.0.0.1.',
+    'example.test..',
+    '[127.0.0.1]',
+    'a..b.test',
+    '*',
+    '*.example.test',
+    'bad host.test',
+    'foo/bar.test',
+    'foo_bar.test',
+  ]) {
+    await rejectsWithCode(async () => matchesIdentity(cert, bad), codes.CONFIG_INVALID);
+  }
+  // Leading-dot query never matches even a literal leading-dot SAN.
+  await mismatch(cert, '.example.test');
+});
+
+test('dnsExcludedBySubtree blocks wildcards overlapping excluded subtrees', () => {
+  assert.equal(dnsExcludedBySubtree('*.example.test', 'bank.example.test'), true);
+  assert.equal(dnsExcludedBySubtree('*.example.test', 'BANK.EXAMPLE.TEST'), true);
+  assert.equal(dnsExcludedBySubtree('*.example.test', '.bank.example.test'), true);
+  assert.equal(dnsExcludedBySubtree('*.example.test', 'sub.bank.example.test'), true);
+  assert.equal(dnsExcludedBySubtree('*.example.test', 'example.test'), true);
+  assert.equal(dnsExcludedBySubtree('*.example.test', '.example.test'), true);
+  assert.equal(dnsExcludedBySubtree('*.example.test', 'badexample.test'), false);
+  assert.equal(dnsExcludedBySubtree('*.example.test', 'other.test'), false);
+  assert.equal(dnsExcludedBySubtree('www.example.test', 'bank.example.test'), false);
 });

@@ -48,7 +48,7 @@ test('SOCKS5 no-auth: greeting, request and reply are byte-exact; tunnel is tran
   assert.equal(toHex(greeting), '050100', 'VER=5, NMETHODS=1, METHODS=[no-auth]');
   assert.equal(toHex(request), toHex(EXPECT_REQUEST));
   assert.deepEqual(fake.call.addr, { hostname: 'socks.example', port: 1080 });
-  assert.deepEqual(fake.call.opts, { secureTransport: 'starttls', allowHalfOpen: false });
+  assert.deepEqual(fake.call.opts, { secureTransport: 'off', allowHalfOpen: false });
 
   const w = tunnel.writable.getWriter();
   await w.write(utf8('ping'));
@@ -440,12 +440,44 @@ test('parseIpv6: rejects malformed addresses with CONFIG_INVALID', async () => {
     ['1::2::3', /more than one "::"/],
     ['1:2:3:4:5:6:7:8:9', /9 groups/], // uncompressed, one group too many
     ['1:2:3:4:5::6:7:8:9', /too many groups/], // compressed but already over 8
+    ['1:2:3:4::5:6:7:8', /too many groups/], // 0-group "::" compression is invalid
+    ['1:2:3:4:5:6:7:1.2.3.4', /9 groups/], // overlong embedded IPv4 must not truncate
+    ['1:2:3:4:5:6::1.2.3.4', /too many groups/], // 0-group "::" with embedded IPv4
     ['2001:xyz::1', /invalid group "xyz"/],
     ['12345::1', /invalid group/], // a group is at most 4 hex digits
     ['::ffff:1.2.3.999', /not a valid IPv6 address/], // embedded IPv4 octet out of range
+    ['::ffff:01.2.3.4', /not a valid IPv6 address/], // leading-zero IPv4 octet rejected
   ];
   for (const [text, match] of cases) {
     const err = await rejectsWithCode(() => parseIpv6(text), codes.CONFIG_INVALID, match);
     assert.ok(err.message.includes(text), `message must quote the rejected input: ${err.message}`);
   }
+});
+
+test('encodeAddress: leading-zero IPv4 is treated as domain, not IPv4', () => {
+  const encoded = encodeAddress({ hostname: '01.2.3.4', port: 80 });
+  assert.equal(encoded[0], 0x03, 'leading-zero octets must not be parsed as ATYP IPv4');
+});
+
+test('SOCKS5: non-zero REP reports SOCKS5_REPLY even without a valid BND.ADDR', async () => {
+  const fake = fakeProxy(async (peer) => {
+    await peer.readExactly(3);
+    peer.send(bytes(0x05, 0x00));
+    await peer.readExactly(18);
+    peer.send(bytes(0x05, 0x05, 0x00, 0x99)); // REP=0x05 refused, invalid ATYP, no BND.ADDR
+    peer.end();
+  });
+  const err = await rejectsWithCode(() => open(fake), codes.SOCKS5_REPLY, /connection refused/);
+  assert.match(err.message, /0x05/);
+  assert.ok(fake.call.closed);
+});
+
+test('SOCKS5: aborting mid-handshake closes the socket immediately', async () => {
+  const ac = new AbortController();
+  const fake = fakeProxy(async (peer) => {
+    await peer.readExactly(3);
+    ac.abort(new Error('cancelled mid-socks5'));
+  });
+  await assert.rejects(() => open(fake, { signal: ac.signal }), { message: 'cancelled mid-socks5' });
+  assert.ok(fake.call.closed, 'aborted SOCKS5 handshake must close the socket');
 });

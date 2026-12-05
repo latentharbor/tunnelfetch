@@ -146,6 +146,17 @@ test('EOF closes cleanly for a BYOB reader', async () => {
   assert.equal(value.byteLength, 0);
 });
 
+test('EOF closes cleanly for a BYOB reader with a non-zero byteOffset view', async () => {
+  const { socket } = byteSocket(['REPLY']);
+  const reader = await afterHandshake(socket, 5);
+  const byob = tunnelReadable(socket, reader).getReader({ mode: 'byob' });
+  const view = new Uint8Array(new ArrayBuffer(32), 8, 16);
+  const { done, value } = await byob.read(view);
+  assert.equal(done, true);
+  assert.equal(value.byteLength, 0);
+  assert.equal(value.byteOffset, 8);
+});
+
 test('cancel reaches the socket after promotion', async () => {
   let cancelled = null;
   const readable = new ReadableStream({

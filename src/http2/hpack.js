@@ -1,32 +1,10 @@
 // HPACK (RFC 7541): header compression for HTTP/2.
-//
-// HPACK is a hostile-input parser and is treated as one throughout. The dynamic table is a
-// documented denial-of-service surface (RFC 7541 s7.1, s7.3): a peer can try to make a decoder
-// allocate unbounded memory, reference a table slot that does not exist, or blow up a small
-// header block into a huge header list. Every one of those is refused here rather than absorbed:
-//
-//   * the dynamic table is bounded by the size we advertised in SETTINGS (never the peer's wish),
-//     and an index outside the valid range is a typed error naming the index and the bound;
-//   * the decoded header LIST is bounded independently, because a bounded table still permits a
-//     bomb built from references, and a length that disagrees with the buffer is fatal;
-//   * a decoded integer is bounded so a run of continuation bytes cannot spin or overflow;
-//   * Huffman decoding (huffman.js) rejects invalid padding, so a "valid" block with junk tail
-//     bits does not decode to something a stricter peer would read differently.
-//
-// The encoder is deliberately STATELESS: it references the static table and emits everything else
-// as a literal. It never reads its own dynamic table, so its output does not depend on request
-// history and is trivially reproducible — which is what lets the offline suite pin it byte for
-// byte, and what lets it match curl's first-request encoding exactly. It still emits the
-// incremental-indexing opcode where curl does (so the peer's table state, and thus the wire
-// fingerprint, matches), it simply never depends on the entries that creates.
 
 import { Http2Error, LimitError, codes } from '../errors.js';
-import { concat, utf8 } from '../util/bytes.js';
-import { huffmanDecode, huffmanEncode, huffmanEncodedLength } from './huffman.js';
+import { latin1, utf8 } from '../util/bytes.js';
+import { huffmanDecode, huffmanEncodeInto, huffmanEncodedLength } from './huffman.js';
 
-const decoder = new TextDecoder('utf-8', { fatal: false });
-
-/** RFC 7541 Appendix A. Index 0 is a placeholder so table[i] is the RFC's entry i (1-based). */
+/** RFC 7541 Appendix A (1-based; index 0 is unused). */
 const STATIC_TABLE = [
   ['', ''],
   [':authority', ''],
@@ -93,35 +71,33 @@ const STATIC_TABLE = [
 ];
 const STATIC_COUNT = STATIC_TABLE.length - 1; // 61
 
-/** The overhead RFC 7541 s4.1 charges every dynamic entry, on top of its name and value octets. */
+// O(1) lookup indices for the static table.
+/** @type {Map<string, number>} */
+const STATIC_FULL_INDEX = new Map();
+/** @type {Map<string, number>} */
+const STATIC_NAME_INDEX = new Map();
+for (let i = 1; i <= STATIC_COUNT; i++) {
+  const [name, value] = STATIC_TABLE[i];
+  const key = `${name}\0${value}`;
+  if (!STATIC_FULL_INDEX.has(key)) STATIC_FULL_INDEX.set(key, i);
+  if (!STATIC_NAME_INDEX.has(name)) STATIC_NAME_INDEX.set(name, i);
+}
+
 const ENTRY_OVERHEAD = 32;
-
-/** Default SETTINGS_HEADER_TABLE_SIZE (RFC 9113 s6.5.2): the size we advertise, so the size the
- *  peer's encoder may fill in our decoder. A size update above this is a COMPRESSION_ERROR. */
 export const DEFAULT_HEADER_TABLE_SIZE = 4096;
-
-// A single integer with many continuation bytes is a spin/overflow attempt; 6 bytes past the
-// prefix already covers any length this client will ever see (2^35), so more is refused.
 const MAX_INTEGER_CONTINUATION_BYTES = 6;
 
 // ---------------------------------------------------------------------- integer / string coding
 
-/**
- * Decode an HPACK variable-length integer (RFC 7541 s5.1) with an `n`-bit prefix.
- * @param {Uint8Array} buf
- * @param {number} pos index of the prefix byte
- * @param {number} n prefix bit width (1..8)
- * @returns {{ value: number, pos: number }}
- */
+/** @private */
 function decodeInteger(buf, pos, n) {
   const max = (1 << n) - 1;
   if (pos >= buf.length) {
     throw new Http2Error(codes.HTTP2_COMPRESSION, 'truncated HPACK integer prefix');
   }
-  let value = buf[pos] & max;
-  pos++;
+  let value = buf[pos++] & max;
   if (value < max) return { value, pos };
-  let m = 0;
+  let shift = 1;
   let bytes = 0;
   for (;;) {
     if (pos >= buf.length) {
@@ -134,21 +110,20 @@ function decodeInteger(buf, pos, n) {
       );
     }
     const b = buf[pos++];
-    value += (b & 0x7f) * 2 ** m;
+    value += (b & 0x7f) * shift;
     if (!Number.isSafeInteger(value)) {
       throw new Http2Error(codes.HTTP2_COMPRESSION, 'HPACK integer overflows a safe integer');
     }
     if ((b & 0x80) === 0) break;
-    m += 7;
+    shift *= 128;
   }
   return { value, pos };
 }
 
 /**
- * Decode an HPACK string literal (RFC 7541 s5.2): a Huffman flag, a length, then the octets.
- * @param {Uint8Array} buf
- * @param {number} pos
- * @returns {{ bytes: Uint8Array, pos: number }}
+ * Decode an HPACK string literal directly to a 1:1 latin1 string (preserving opaque octets so
+ * `str.length` always equals wire octet length per RFC 7541 §4.1).
+ * @private
  */
 function decodeString(buf, pos) {
   if (pos >= buf.length) {
@@ -164,102 +139,92 @@ function decodeString(buf, pos) {
     );
   }
   const raw = buf.subarray(p, p + len);
-  return { bytes: huffman ? huffmanDecode(raw) : raw.slice(), pos: p + len };
-}
-
-/** Encode an HPACK integer with an `n`-bit prefix; `prefixBits` are the high bits of the first byte. */
-function encodeInteger(value, n, prefixBits) {
-  const max = (1 << n) - 1;
-  if (value < max) return Uint8Array.of(prefixBits | value);
-  const out = [prefixBits | max];
-  let v = value - max;
-  while (v >= 0x80) {
-    out.push((v & 0x7f) | 0x80);
-    v = Math.floor(v / 128);
-  }
-  out.push(v);
-  return Uint8Array.from(out);
-}
-
-/** Encode an HPACK string literal, Huffman-coding it only when that is strictly shorter. */
-function encodeString(bytes) {
-  if (huffmanEncodedLength(bytes) < bytes.length) {
-    const packed = huffmanEncode(bytes);
-    return concat([encodeInteger(packed.length, 7, 0x80), packed]);
-  }
-  return concat([encodeInteger(bytes.length, 7, 0x00), bytes]);
+  return { value: latin1(huffman ? huffmanDecode(raw) : raw), pos: p + len };
 }
 
 // ---------------------------------------------------------------------- decoder
 
 /**
  * @typedef {object} HpackDecoderOptions
- * @property {number} [maxTableSize] the SETTINGS_HEADER_TABLE_SIZE we advertised; the dynamic
- *   table may not exceed it and a size update above it is fatal. Default 4096.
- * @property {number} [maxHeaderListSize] fail-closed cap on the decoded header list (sum of
- *   name+value+32 per field). Default 262144. We do not advertise this to the peer, so it is a
- *   self-protection bound, not a promise; over it is a LimitError.
+ * @property {number} [maxTableSize] advertised SETTINGS_HEADER_TABLE_SIZE, default 4096
+ * @property {number} [maxHeaderListSize] decoded header list cap, default 262144
  */
 
-/**
- * A stateful HPACK decoder. One per connection per direction: the dynamic table is shared state
- * across every header block on the connection, so a single decoder instance must live as long as
- * the connection does.
- */
+/** Stateful HPACK decoder with an O(1) ring-buffer dynamic table. */
 export class HpackDecoder {
   /** @param {HpackDecoderOptions} [opts] */
   constructor({ maxTableSize = DEFAULT_HEADER_TABLE_SIZE, maxHeaderListSize = 262144 } = {}) {
-    /** @type {Array<[string, string, number]>} name, value, entry-size — newest at index 0 */
-    this._dynamic = [];
+    /** @private @type {Array<[string, string, number] | undefined>} */
+    this._ring = new Array(16);
+    /** @private */
+    this._head = 0;
+    /** @private */
+    this._count = 0;
+    /** @private */
     this._size = 0;
+    /** @private */
     this._maxSize = maxTableSize;
-    this._limit = maxTableSize; // the hard ceiling a size update may not exceed
+    /** @private */
+    this._limit = maxTableSize;
+    /** @private */
     this._maxHeaderListSize = maxHeaderListSize;
   }
 
-  /** Current number of entries, exposed for tests that assert eviction. */
+  /** Current number of entries in the dynamic table. */
   get dynamicLength() {
-    return this._dynamic.length;
+    return this._count;
   }
 
-  /**
-   * Look up index `i` (RFC 7541 s2.3.3: 1..STATIC_COUNT is static, above that is dynamic,
-   * newest first). Fails closed on 0 and on anything past the end of the dynamic table.
-   * @param {number} i
-   * @returns {[string, string]}
-   */
+  /** @private */
+  _evictOldest() {
+    const mask = this._ring.length - 1;
+    const tail = (this._head + this._count - 1) & mask;
+    const evicted = this._ring[tail];
+    this._ring[tail] = undefined;
+    this._count--;
+    this._size -= evicted[2];
+  }
+
+  /** @private */
   _lookup(i) {
     if (i === 0) {
       throw new Http2Error(codes.HTTP2_COMPRESSION, 'HPACK index 0 is not a valid table entry');
     }
     if (i <= STATIC_COUNT) return STATIC_TABLE[i];
     const d = i - STATIC_COUNT - 1;
-    if (d >= this._dynamic.length) {
+    if (d >= this._count) {
       throw new Http2Error(
         codes.HTTP2_COMPRESSION,
-        `HPACK index ${i} is out of range (static 1..${STATIC_COUNT}, ` +
-          `dynamic holds ${this._dynamic.length})`,
-        { index: i, staticCount: STATIC_COUNT, dynamicLength: this._dynamic.length },
+        `HPACK index ${i} is out of range (static 1..${STATIC_COUNT}, dynamic holds ${this._count})`,
+        { index: i, staticCount: STATIC_COUNT, dynamicLength: this._count },
       );
     }
-    const [name, value] = this._dynamic[d];
-    return [name, value];
+    return this._ring[(this._head + d) & (this._ring.length - 1)];
   }
 
-  /** Insert into the dynamic table, evicting oldest entries until it fits (RFC 7541 s4.4). */
+  /** @private */
   _insert(name, value) {
     const entrySize = name.length + value.length + ENTRY_OVERHEAD;
-    // Adding an entry larger than the whole table empties the table and stores nothing.
-    while (this._size + entrySize > this._maxSize && this._dynamic.length > 0) {
-      this._size -= this._dynamic.pop()[2];
+    while (this._size + entrySize > this._maxSize && this._count > 0) {
+      this._evictOldest();
     }
     if (entrySize <= this._maxSize) {
-      this._dynamic.unshift([name, value, entrySize]);
+      if (this._count === this._ring.length) {
+        const oldCap = this._ring.length;
+        const next = new Array(oldCap * 2);
+        const mask = oldCap - 1;
+        for (let i = 0; i < this._count; i++) next[i] = this._ring[(this._head + i) & mask];
+        this._ring = next;
+        this._head = 0;
+      }
+      this._head = (this._head - 1) & (this._ring.length - 1);
+      this._ring[this._head] = [name, value, entrySize];
+      this._count++;
       this._size += entrySize;
     }
   }
 
-  /** Apply a dynamic table size update (RFC 7541 s6.3), refusing one above what we advertised. */
+  /** @private */
   _resize(newSize) {
     if (newSize > this._limit) {
       throw new Http2Error(
@@ -269,29 +234,29 @@ export class HpackDecoder {
       );
     }
     this._maxSize = newSize;
-    while (this._size > this._maxSize && this._dynamic.length > 0) {
-      this._size -= this._dynamic.pop()[2];
+    while (this._size > this._maxSize && this._count > 0) {
+      this._evictOldest();
     }
   }
 
   /**
-   * Decode one header block into an ordered list of [name, value] pairs.
+   * Decode one HPACK header block into an ordered list of [name, value] pairs.
    * @param {Uint8Array} block
    * @returns {Array<[string, string]>}
    */
   decode(block) {
+    /** @type {Array<[string, string]>} */
     const out = [];
     let listSize = 0;
     let pos = 0;
-    // A dynamic table size update is only legal before any header field in the block (s4.2).
     let sawField = false;
+
     const add = (name, value) => {
       listSize += name.length + value.length + ENTRY_OVERHEAD;
       if (listSize > this._maxHeaderListSize) {
         throw new LimitError(
           codes.HTTP2_HEADER,
-          `decoded header list reached ${listSize} bytes, over the ` +
-            `${this._maxHeaderListSize} byte limit`,
+          `decoded header list reached ${listSize} bytes, over the ${this._maxHeaderListSize} byte limit`,
           { limit: this._maxHeaderListSize },
         );
       }
@@ -301,18 +266,15 @@ export class HpackDecoder {
     while (pos < block.length) {
       const first = block[pos];
       if (first & 0x80) {
-        // 6.1 Indexed Header Field.
         const { value: idx, pos: p } = decodeInteger(block, pos, 7);
         pos = p;
-        const [name, value] = this._lookup(idx);
-        add(name, value);
+        const entry = this._lookup(idx);
+        add(entry[0], entry[1]);
         sawField = true;
       } else if (first & 0x40) {
-        // 6.2.1 Literal with Incremental Indexing.
-        ({ pos } = this._literal(block, pos, 6, out.length, add, (n, v) => this._insert(n, v)));
+        pos = this._literal(block, pos, 6, add, true);
         sawField = true;
       } else if (first & 0x20) {
-        // 6.3 Dynamic Table Size Update.
         if (sawField) {
           throw new Http2Error(
             codes.HTTP2_COMPRESSION,
@@ -323,98 +285,135 @@ export class HpackDecoder {
         pos = p;
         this._resize(newSize);
       } else {
-        // 6.2.2 Literal without Indexing (0x00) and 6.2.3 Literal Never Indexed (0x10) — both
-        // 4-bit prefix, neither touches the dynamic table.
-        ({ pos } = this._literal(block, pos, 4, out.length, add, null));
+        pos = this._literal(block, pos, 4, add, false);
         sawField = true;
       }
     }
     return out;
   }
 
-  /**
-   * Shared body of the three literal representations: an optionally indexed name, then a value.
-   * @param {(name: string, value: string) => void} add
-   * @param {null | ((name: string, value: string) => void)} index insert into the dynamic table, or null
-   */
-  _literal(block, pos, prefixBits, _fieldIndex, add, index) {
+  /** @private */
+  _literal(block, pos, prefixBits, add, shouldIndex) {
     const { value: nameIdx, pos: p1 } = decodeInteger(block, pos, prefixBits);
     let name;
     let p = p1;
     if (nameIdx === 0) {
       const s = decodeString(block, p);
-      name = decoder.decode(s.bytes);
+      name = s.value;
       p = s.pos;
     } else {
       name = this._lookup(nameIdx)[0];
     }
     const vs = decodeString(block, p);
-    const value = decoder.decode(vs.bytes);
-    add(name, value);
-    if (index) index(name, value);
-    return { pos: vs.pos };
+    add(name, vs.value);
+    if (shouldIndex) this._insert(name, vs.value);
+    return vs.pos;
   }
 }
 
 // ---------------------------------------------------------------------- encoder
 
 /**
- * Find a static-table entry. Returns `{ index }` for a full name+value match, `{ nameIndex }`
- * for a name-only match, or null. The dynamic table is intentionally not consulted; see the
- * module header for why a stateless encoder is the right trade here.
+ * @typedef {object} HpackField
+ * @property {string} name lowercased field name
+ * @property {string} value field value
+ * @property {'incremental' | 'without' | 'never'} [indexing] default 'incremental'
  */
-function staticLookup(name, value) {
-  let nameIndex = 0;
-  for (let i = 1; i <= STATIC_COUNT; i++) {
-    if (STATIC_TABLE[i][0] === name) {
-      if (STATIC_TABLE[i][1] === value) return { index: i };
-      if (nameIndex === 0) nameIndex = i;
-    }
+
+/** @private */
+function ensureCapacity(buf, pos, need) {
+  if (pos + need <= buf.length) return buf;
+  let cap = buf.length * 2;
+  while (cap < pos + need) cap *= 2;
+  const next = new Uint8Array(cap);
+  next.set(buf.subarray(0, pos));
+  return next;
+}
+
+/** @private */
+function writeInteger(buf, pos, value, n, prefixBits) {
+  const max = (1 << n) - 1;
+  if (value < max) {
+    buf[pos] = prefixBits | value;
+    return pos + 1;
   }
-  return nameIndex ? { nameIndex } : null;
+  buf[pos++] = prefixBits | max;
+  let v = value - max;
+  while (v >= 0x80) {
+    buf[pos++] = (v & 0x7f) | 0x80;
+    v = Math.floor(v / 128);
+  }
+  buf[pos++] = v;
+  return pos;
 }
 
 /**
- * @typedef {object} HpackField
- * @property {string} name already lowercased by the caller — HPACK does not case-fold, and
- *   HTTP/2 forbids uppercase field names on the wire (RFC 9113 s8.2.1)
- * @property {string} value
- * @property {'incremental' | 'without' | 'never'} [indexing] how to represent it when it is not a
- *   full static match. Default 'incremental', which is what curl uses for most fields.
- */
-
-/**
- * Encode an ordered list of header fields into one HPACK block. Order is preserved exactly, which
- * is load-bearing: HTTP/2 requires all pseudo-headers before regular ones, and the pseudo-header
- * ORDER is part of the client fingerprint the caller is matching.
- *
+ * Encode an ordered list of header fields into one HPACK block using a single growable buffer.
+ * Optionally emits RFC 7541 §6.3 Dynamic Table Size Updates at the start of the block.
  * @param {HpackField[]} fields
+ * @param {{ tableSizeUpdates?: number[] }} [opts]
  * @returns {Uint8Array}
  */
-export function encodeHeaderBlock(fields) {
-  const parts = [];
-  for (const f of fields) {
+export function encodeHeaderBlock(fields, opts) {
+  let buf = new Uint8Array(256);
+  let pos = 0;
+
+  if (opts?.tableSizeUpdates) {
+    for (const size of opts.tableSizeUpdates) {
+      buf = ensureCapacity(buf, pos, 10);
+      pos = writeInteger(buf, pos, size, 5, 0x20);
+    }
+  }
+
+  for (let i = 0; i < fields.length; i++) {
+    const f = fields[i];
     const name = f.name;
-    const valueBytes = utf8(f.value);
-    const found = staticLookup(name, f.value);
-    if (found && found.index !== undefined) {
-      // A full match is the same one byte for everyone; curl uses it for :method and :scheme.
-      parts.push(encodeInteger(found.index, 7, 0x80));
+    const fullIdx = STATIC_FULL_INDEX.get(`${name}\0${f.value}`);
+    if (fullIdx !== undefined) {
+      buf = ensureCapacity(buf, pos, 4);
+      pos = writeInteger(buf, pos, fullIdx, 7, 0x80);
       continue;
     }
+
     const indexing = f.indexing ?? 'incremental';
-    // prefix pattern and width per representation (RFC 7541 s6.2).
-    const [prefixBits, prefixWidth] =
-      indexing === 'incremental' ? [0x40, 6] : indexing === 'never' ? [0x10, 4] : [0x00, 4];
-    const nameIndex = found ? found.nameIndex : 0;
-    if (nameIndex) {
-      parts.push(encodeInteger(nameIndex, prefixWidth, prefixBits));
+    const prefixBits = indexing === 'incremental' ? 0x40 : indexing === 'never' ? 0x10 : 0x00;
+    const prefixWidth = indexing === 'incremental' ? 6 : 4;
+    const nameIdx = STATIC_NAME_INDEX.get(name) ?? 0;
+
+    if (nameIdx) {
+      buf = ensureCapacity(buf, pos, 4);
+      pos = writeInteger(buf, pos, nameIdx, prefixWidth, prefixBits);
     } else {
-      parts.push(encodeInteger(0, prefixWidth, prefixBits), encodeString(utf8(name)));
+      const nameBytes = utf8(name);
+      const hLen = huffmanEncodedLength(nameBytes);
+      const useHuff = hLen < nameBytes.length;
+      const wireLen = useHuff ? hLen : nameBytes.length;
+      buf = ensureCapacity(buf, pos, 12 + wireLen);
+      pos = writeInteger(buf, pos, 0, prefixWidth, prefixBits);
+      pos = writeInteger(buf, pos, wireLen, 7, useHuff ? 0x80 : 0x00);
+      if (useHuff) {
+        pos = huffmanEncodeInto(nameBytes, buf, pos);
+      } else {
+        buf.set(nameBytes, pos);
+        pos += wireLen;
+      }
     }
-    parts.push(encodeString(valueBytes));
+
+    const valueBytes = utf8(f.value);
+    const vHLen = huffmanEncodedLength(valueBytes);
+    const vUseHuff = vHLen < valueBytes.length;
+    const vWireLen = vUseHuff ? vHLen : valueBytes.length;
+    buf = ensureCapacity(buf, pos, 10 + vWireLen);
+    pos = writeInteger(buf, pos, vWireLen, 7, vUseHuff ? 0x80 : 0x00);
+    if (vUseHuff) {
+      pos = huffmanEncodeInto(valueBytes, buf, pos);
+    } else {
+      buf.set(valueBytes, pos);
+      pos += vWireLen;
+    }
   }
-  return concat(parts);
+
+  return pos === buf.length ? buf : buf.subarray(0, pos);
 }
 
 export { STATIC_TABLE, STATIC_COUNT };

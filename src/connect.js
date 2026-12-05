@@ -1,35 +1,4 @@
 // Obtaining the host runtime's raw-socket factory.
-//
-// Every layer above this one takes `connect` as an argument, and that is deliberate: it is what
-// keeps src/ free of runtime-specific imports and what makes every protocol path testable over an
-// in-memory pipe. This module does not weaken that. It answers a narrower question that callers
-// kept answering badly by hand:
-//
-//   given a runtime whose socket factory lives behind a module specifier, produce a validated
-//   ConnectFn, or fail with an error that says what was tried.
-//
-// Two rules shape the design.
-//
-//  1. The specifier is DATA, supplied by the caller. No module name is baked in here, because a
-//     name baked in is behaviour conditioned on one vendor's runtime, and this package is not
-//     allowed to have any. The host application knows which runtime it is running on; this module
-//     does not need to guess, and a wrong guess is worse than an argument.
-//
-//  2. The import is dynamic and its failure is caught. A static import of a specifier that only
-//     resolves on one runtime makes this module unloadable everywhere else, which would take the
-//     whole package down with it on every other platform.
-//
-// A BUNDLER CAVEAT that matters more than it looks. The default importer calls `import(spec)` with
-// a variable. Bundlers cannot see through a variable specifier, so they will not include the
-// target module in the output, and on a bundled deployment the import fails at runtime even though
-// the module exists. Where a bundler is in play — which on edge runtimes is nearly always — pass
-// the socket factory straight in as `connect`, or pass an `importModule` that closes over a
-// LITERAL specifier the bundler can see:
-//
-//   resolveConnect({ importModule: () => import('some:sockets') })
-//
-// That is why `connect` is checked first and short-circuits without importing anything: direct
-// injection is the recommended path, and the specifier list is the convenience, not the contract.
 
 import { ConfigError, codes } from './errors.js';
 
@@ -38,18 +7,14 @@ import { ConfigError, codes } from './errors.js';
 
 /**
  * @typedef {object} ResolveConnectOptions
- * @property {ConnectFn} [connect] an already-obtained socket factory. Checked first and returned
- *   as-is, so the recommended path costs no import and cannot be defeated by a bundler.
- * @property {string[]} [specifiers] module specifiers to try, in order. The first module whose
- *   `exportName` is callable wins.
- * @property {(specifier: string) => Promise<object>} [importModule] the importer. Defaults to a
- *   dynamic `import()`; override it to hand the bundler a literal specifier.
- * @property {string} [exportName] the export to read off each module. Default 'connect'.
+ * @property {ConnectFn} [connect] an already-obtained socket factory, returned as-is
+ * @property {string[]} [specifiers] module specifiers to try in order
+ * @property {(specifier: string) => Promise<object>} [importModule] dynamic importer override
+ * @property {string} [exportName] export to read off each module (default 'connect')
  */
 
 /**
- * Is `value` shaped like a socket factory? Only callability can be checked without dialling, so
- * that is what this checks — the duplex contract is enforced when a socket is actually opened.
+ * Check whether `value` is callable like a socket factory.
  * @param {unknown} value
  * @returns {value is ConnectFn}
  */
@@ -58,29 +23,25 @@ export function isConnectFn(value) {
 }
 
 /**
- * Resolve a ConnectFn from an injected factory or from the first module specifier that yields one.
- *
- * Resolution order, and nothing else is consulted:
- *   1. `options.connect`, when callable.
- *   2. each entry of `options.specifiers`, in order.
- *
- * Throws ConfigError (CONFIG_UNSATISFIABLE) when nothing resolves, listing every specifier tried
- * with the reason it failed. A socket factory that cannot be found is a deployment mistake, and a
- * deployment mistake deserves to name the thing that was missing rather than surface later as
- * "connect is not a function" from inside the TLS layer.
- *
+ * Resolve a ConnectFn from `options.connect` or the first module in `options.specifiers`
+ * that exports a callable `exportName`.
  * @param {ResolveConnectOptions} [options]
  * @returns {Promise<ConnectFn>}
  */
 export async function resolveConnect(options = {}) {
+  if (options === null || typeof options !== 'object' || Array.isArray(options)) {
+    throw new ConfigError(
+      codes.CONFIG_INVALID,
+      `resolveConnect options must be an object, got ${describe(options)}`,
+    );
+  }
   const { connect, specifiers = [], importModule = defaultImport, exportName = 'connect' } = options;
 
   if (connect !== undefined && connect !== null) {
     if (!isConnectFn(connect)) {
       throw new ConfigError(
         codes.CONFIG_INVALID,
-        `connect must be a function returning { readable, writable, opened?, close? }, got ` +
-          `${describe(connect)}`,
+        `connect must be a function returning { readable, writable, opened?, close? }, got ${describe(connect)}`,
       );
     }
     return connect;
@@ -91,6 +52,12 @@ export async function resolveConnect(options = {}) {
   }
   if (typeof importModule !== 'function') {
     throw new ConfigError(codes.CONFIG_INVALID, 'importModule must be a function');
+  }
+  if (typeof exportName !== 'string' || exportName === '') {
+    throw new ConfigError(
+      codes.CONFIG_INVALID,
+      `exportName must be a non-empty string, got ${describe(exportName)}`,
+    );
   }
 
   /** @type {string[]} */
@@ -106,8 +73,6 @@ export async function resolveConnect(options = {}) {
     try {
       mod = await importModule(specifier);
     } catch (cause) {
-      // Not resolvable on this runtime, which for a portable specifier list is the expected
-      // outcome for every entry but one. Recorded, not thrown.
       tried.push(`${specifier}: not importable (${cause?.message ?? cause})`);
       continue;
     }
@@ -127,14 +92,8 @@ export async function resolveConnect(options = {}) {
 }
 
 /**
- * Flatten a runtime socket into a plain duplex object.
- *
- * Worth its own function because of a trap that has already cost this package a bug: on the edge
- * runtime a socket's `readable` and `writable` are ACCESSORS ON THE PROTOTYPE, so `{ ...socket }`
- * copies neither and the first read fails far away, inside the TLS layer, with "Cannot read
- * properties of undefined (reading 'getReader')". Reading the properties explicitly — which is
- * what this does — is the only spread-safe way to hand a host socket to code that may copy it.
- *
+ * Flatten a runtime socket (whose `readable`/`writable` may be prototype accessors) into a
+ * spread-safe plain duplex object.
  * @param {Duplex} socket
  * @returns {Duplex}
  */
@@ -161,8 +120,7 @@ export function normaliseSocket(socket) {
 }
 
 /**
- * Wrap a ConnectFn so every socket it returns is flattened by normaliseSocket. Useful when the
- * factory comes from a runtime whose sockets are host objects rather than plain records.
+ * Wrap a ConnectFn so every socket it returns is flattened by {@link normaliseSocket}.
  * @param {ConnectFn} connect
  * @returns {ConnectFn}
  */
@@ -173,12 +131,12 @@ export function normalisingConnect(connect) {
   return (addr, opts) => normaliseSocket(connect(addr, opts));
 }
 
-/** The default importer: a dynamic import a bundler cannot see through. See the header caveat. */
+/** @private */
 function defaultImport(specifier) {
   return import(specifier);
 }
 
-/** A short, safe rendering of a bad argument for an error message. */
+/** @private */
 function describe(value) {
   if (value === null) return 'null';
   if (Array.isArray(value)) return 'an array';

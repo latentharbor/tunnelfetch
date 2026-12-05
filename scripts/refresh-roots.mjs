@@ -30,6 +30,16 @@ export const SOURCE_ID = 'ccadb:IncludedRootsPEMTxt?TrustBitsInclude=Websites';
 const b64 = (u8) => (u8 == null ? null : Buffer.from(u8).toString('base64'));
 const sha256hex = (u8) => createHash('sha256').update(u8).digest('hex');
 
+/** 32-bit FNV-1a over raw subject DN bytes — fast synchronous bucket key (verified by equal()). */
+function fnv1a32Hex(bytes) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < bytes.byteLength; i++) {
+    h ^= bytes[i];
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h.toString(16).padStart(8, '0');
+}
+
 /**
  * PEM text -> packed anchor records. Strips each root to the RFC 5280 s6.1.1 trust-anchor triple
  * (name, key, constraints) plus validity and SKI: the self-signature is never verified by path
@@ -49,7 +59,7 @@ export function buildAnchors(pemText) {
     if (seen.has(dedupeKey)) continue;
     seen.add(dedupeKey);
     anchors.push({
-      subjectHash: sha256hex(cert.subject.bytes),
+      subjectHash: fnv1a32Hex(cert.subject.bytes),
       name: cert.subject.text,
       s: b64(cert.subject.bytes),
       spki: b64(cert.spki.spkiDer),
@@ -83,22 +93,12 @@ export function buildModuleSource(pemText, { source, retrievedAt }) {
   });
 
   const code = `// Bundled trust anchor store. GENERATED FILE — do not edit; run \`npm run roots:refresh\`.
-//
-// Root certificate data from Mozilla / Common CA Database (CCADB),
-// licensed under CDLA-Permissive-2.0 (https://cdla.dev/permissive-2-0/).
-//
-// Anchors are STRIPPED per RFC 5280 s6.1.1 — subject DN bytes, SPKI, validity, subject key
-// identifier, and raw name-constraints — because a trust anchor is a (name, key, constraints)
-// triple and a root's own self-signature is never verified. The store is indexed by SHA-256 of
-// the subject DN so a handshake decodes exactly the one anchor its chain lands on: this runs on
-// CPU-metered runtimes, and scanning every anchor per connection is not acceptable.
-//
-// A stale store is a slow-burning availability bug ("TLS randomly fails", months later), which
-// is why provenance below records exactly what was fetched and when.
-//
-// This module must never import from \`node:\` — it ships to runtimes that have none of it.
+// Root certificate data: Mozilla / Common CA Database (CCADB), licensed CDLA-Permissive-2.0.
+// Indexed synchronously by 32-bit FNV-1a of subject DN DER (verified byte-for-byte via equal()),
+// with per-anchor memoization so each matched root unpacks and parses its SPKI at most once.
 
-import { equal, toHex } from '../util/bytes.js';
+import { equal, fromBase64 } from '../util/bytes.js';
+import { parseSubjectPublicKeyInfo } from './x509.js';
 
 /** Where these anchors came from. */
 export const provenance = Object.freeze({
@@ -109,10 +109,8 @@ export const provenance = Object.freeze({
 });
 
 /**
- * hex(SHA-256(subject DN DER)) -> packed anchors sharing that subject.
- * Packed anchor: { name, s: base64 subject DN, spki: base64 SPKI DER, ski: base64|null,
- * nc: base64 raw nameConstraints extnValue|null, nb/na: epoch ms }.
- * @type {{ [subjectDnSha256: string]: PackedAnchor[] }}
+ * hex(FNV-1a-32(subject DN DER)) -> packed anchors sharing that bucket.
+ * @type {{ [bucket: string]: PackedAnchor[] }}
  */
 const STORE = {
 ${entries.join('\n')}
@@ -124,54 +122,70 @@ ${entries.join('\n')}
  */
 
 /**
- * An unpacked anchor record, shaped for path validation's normalizeAnchor: name constraints
- * stay raw (\`nameConstraintsBytes\`) so only the anchor a handshake lands on pays for parsing.
  * @typedef {object} StoredAnchor
  * @property {string} subjectText
  * @property {Uint8Array} subjectBytes
  * @property {Uint8Array} spkiDer
+ * @property {import('./x509.js').Spki} spki
  * @property {Uint8Array | null} subjectKeyIdentifier
  * @property {Uint8Array | null} nameConstraintsBytes
  * @property {number} notBefore
  * @property {number} notAfter
  */
 
-/** @type {(b64: string) => Uint8Array} */
-function fromBase64(b64) {
-  const bin = atob(b64);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out;
+/** @type {WeakMap<PackedAnchor, StoredAnchor>} */
+const UNPACK_CACHE = new WeakMap();
+
+/**
+ * @param {Uint8Array} bytes
+ * @returns {string}
+ */
+function fnv1a32Hex(bytes) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < bytes.byteLength; i++) {
+    h ^= bytes[i];
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h.toString(16).padStart(8, '0');
 }
 
 /** @type {(p: PackedAnchor) => StoredAnchor} */
 function unpack(p) {
-  return {
+  let cached = UNPACK_CACHE.get(p);
+  if (cached) return cached;
+  const spkiDer = fromBase64(p.spki);
+  cached = {
     subjectText: p.name,
     subjectBytes: fromBase64(p.s),
-    spkiDer: fromBase64(p.spki),
+    spkiDer,
+    spki: parseSubjectPublicKeyInfo(spkiDer),
     subjectKeyIdentifier: p.ski ? fromBase64(p.ski) : null,
     nameConstraintsBytes: p.nc ? fromBase64(p.nc) : null,
     notBefore: p.nb,
     notAfter: p.na,
   };
+  UNPACK_CACHE.set(p, cached);
+  return cached;
 }
 
 /**
- * Anchor source consumed by path validation: resolves the anchors for one issuer DN. The DN is
- * hashed to index the store, and the stored DN is compared byte-for-byte afterwards so even a
- * hash-bucket surprise cannot alias two names.
+ * Synchronous anchor source consumed by path validation.
  */
 export const systemAnchors = {
   /**
    * @param {Uint8Array} dnBytes exact subject DN DER of the issuer being resolved
-   * @returns {Promise<StoredAnchor[]>}
+   * @returns {StoredAnchor[]}
    */
-  async forIssuer(dnBytes) {
-    const digest = await crypto.subtle.digest('SHA-256', dnBytes);
-    const packed = STORE[toHex(new Uint8Array(digest))];
+  forIssuer(dnBytes) {
+    const packed = STORE[fnv1a32Hex(dnBytes)];
     if (!packed) return [];
-    return packed.map(unpack).filter((a) => equal(a.subjectBytes, dnBytes));
+    /** @type {StoredAnchor[]} */
+    const out = [];
+    for (const p of packed) {
+      const a = unpack(p);
+      if (equal(a.subjectBytes, dnBytes)) out.push(a);
+    }
+    return out;
   },
 };
 `;

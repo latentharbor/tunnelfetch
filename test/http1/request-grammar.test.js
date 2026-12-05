@@ -9,6 +9,13 @@
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { serializeRequestHead } from '../../src/http1/request.js';
+import {
+  TOKEN_RE,
+  FIELD_VALUE_RE,
+  parseHeaderLine,
+  parseContentLength,
+} from '../../src/http1/grammar.js';
+import { codes } from '../../src/errors.js';
 import { latin1 } from '../../src/util/bytes.js';
 import { rejectsWithCode } from '../_harness.js';
 
@@ -85,5 +92,20 @@ describe('serializeRequestHead: name and method grammar (httpx test_headers)', (
         'HTTP_REQUEST_LINE',
       );
     }
+  });
+});
+
+describe('shared HTTP grammar helpers', () => {
+  test('TOKEN_RE, FIELD_VALUE_RE, parseHeaderLine and parseContentLength', () => {
+    assert.equal(TOKEN_RE.test('X-Test_1'), true);
+    assert.equal(TOKEN_RE.test('Bad Name'), false);
+    assert.equal(FIELD_VALUE_RE.test('ok\tval\xff'), true);
+    assert.equal(FIELD_VALUE_RE.test('bad\x00val'), false);
+    assert.deepEqual(parseHeaderLine('X-Key: \t val \t', codes.HTTP_HEADER), ['X-Key', 'val']);
+    assert.throws(() => parseHeaderLine(' folded: 1', codes.HTTP_HEADER), { code: codes.HTTP_HEADER });
+    assert.deepEqual(parseContentLength(null), { ok: true, length: null });
+    assert.deepEqual(parseContentLength('42, 42'), { ok: true, length: 42 });
+    assert.equal(parseContentLength('10, 20').ok, false);
+    assert.equal(parseContentLength('99999999999999999999').ok, false);
   });
 });

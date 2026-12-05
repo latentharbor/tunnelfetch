@@ -157,3 +157,18 @@ test('the injected X25519 keypair generator is honoured, for replayable handshak
   // Same X25519 key both times; the trailing 32 bytes of the share are identical.
   assert.equal(toHex(a.keyExchange.subarray(EK)), toHex(b.keyExchange.subarray(EK)));
 });
+
+test('deps.randomBytes is forwarded to kem.keygen for deterministic hybrid shares', async () => {
+  const kem = fakeMlKem768();
+  const fixed = await crypto.subtle.generateKey({ name: 'X25519' }, false, ['deriveBits']);
+  const fixedSeed = (n) => new Uint8Array(n).fill(0x5a);
+  const a = await generateHybridKeyShare(kem, {
+    generateKeyPair: async () => fixed,
+    randomBytes: fixedSeed,
+  });
+  const b = await generateHybridKeyShare(kem, {
+    generateKeyPair: async () => fixed,
+    randomBytes: fixedSeed,
+  });
+  assert.equal(toHex(a.keyExchange), toHex(b.keyExchange));
+});

@@ -164,3 +164,32 @@ test('too-many-redirects is reported even when every Location is a fresh valid U
   await rejectsWithCode(() => client.fetch('http://origin.example/start'), 'LIMIT_REDIRECTS');
   await client.close();
 });
+
+test('caller header order and casing survive across redirect hops', async () => {
+  const seen = [];
+  let n = 0;
+  const net = fakeNetwork(async ({ reader, write }) => {
+    for (;;) {
+      let head;
+      try {
+        head = await readRequestHead(reader);
+      } catch {
+        return;
+      }
+      seen.push(head);
+      if (n++ === 0) {
+        await write(response({ status: 302, headers: { location: '/hop2' }, body: '' }));
+      } else {
+        await write(response({ body: 'ok' }));
+      }
+    }
+  });
+  const client = new Client({ connect: net.connect, forceTunnel: true });
+  const res = await client.fetch('http://origin.example/hop1', {
+    headers: [['X-Zebra', '1'], ['X-Alpha', '2']],
+  });
+  assert.equal(await res.text(), 'ok');
+  assert.equal(seen.length, 2);
+  assert.match(seen[1].raw, /\r\nX-Zebra: 1\r\nX-Alpha: 2\r\n/);
+  await client.close();
+});

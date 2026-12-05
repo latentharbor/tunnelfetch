@@ -145,6 +145,12 @@ describe('serializeRequestHead: header injection is rejected', () => {
       codes.HTTP_HEADER,
     );
   });
+
+  test('malformed header entries (not 2-element arrays) are rejected', async () => {
+    for (const bad of [['just-a-string'], [['only-name']], [['a', 'b', 'c']], [null]]) {
+      await rejectsWithCode(inject(bad), codes.HTTP_HEADER);
+    }
+  });
 });
 
 describe('serializeRequestHead: request line validation', () => {
