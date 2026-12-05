@@ -86,15 +86,20 @@ describe('bodyFraming rule 3: Transfer-Encoding', () => {
     );
   });
 
-  test('TE present but final coding not chunked: until-close and NOT reusable', () => {
+  test('TE present with identity only: until-close and NOT reusable', () => {
     assert.deepEqual(frame(200, 'GET', [['transfer-encoding', 'identity']]), {
       kind: 'until-close',
       keepAliveEligible: false,
     });
-    assert.deepEqual(frame(200, 'GET', [['transfer-encoding', 'chunked, identity']]), {
-      kind: 'until-close',
-      keepAliveEligible: false,
-    });
+  });
+
+  test('duplicate chunked or non-final chunked is rejected as smuggling ambiguity', async () => {
+    for (const te of ['chunked, identity', 'chunked, chunked', 'chunked, identity, chunked']) {
+      await rejectsWithCode(
+        () => frame(200, 'GET', [['transfer-encoding', te]]),
+        codes.HTTP_FRAMING_AMBIGUOUS,
+      );
+    }
   });
 
   test('a coding we cannot decode is refused by name, wherever it appears', async () => {

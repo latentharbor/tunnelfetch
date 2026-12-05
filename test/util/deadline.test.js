@@ -218,6 +218,27 @@ test('race on an already-aborted controller rejects immediately', async () => {
   await assert.rejects(() => d.race(Promise.resolve('never seen')));
 });
 
+test('race on an already-aborted controller suppresses rejection of the losing promise', async () => {
+  const env = fakeTimers();
+  const d = new DeadlineController({ connectMs: 1 }, env);
+  d.beginPhase('connect');
+  await env.advance(1);
+  const losing = Promise.reject(new Error('late failure'));
+  await assert.rejects(() => d.race(losing), (e) => e.code === 'TIMEOUT_CONNECT');
+  await settle();
+});
+
+test('beginPhase after dispose is a no-op and schedules no timer', async () => {
+  const env = fakeTimers();
+  const d = new DeadlineController({ connectMs: 50, headersMs: 50 }, env);
+  d.dispose();
+  d.beginPhase('connect');
+  d.beginPhase('headers');
+  assert.equal(env.pending, 0);
+  await env.advance(500);
+  assert.equal(d.aborted, false);
+});
+
 // ------------------------------------------------------------------ stream wrapper
 
 test('withIdleDeadline passes data through unchanged', async () => {

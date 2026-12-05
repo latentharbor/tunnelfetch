@@ -1,20 +1,8 @@
 // SOCKS5 (RFC 1928) with username/password authentication (RFC 1929).
-//
-// Two things here are classic implementation bugs, and both are guarded deliberately:
-//
-//   * The username/password sub-negotiation carries VER = 0x01, not 0x05. Reusing 0x05 produces a
-//     handshake that fails against every conforming server and is maddening to diagnose.
-//   * The reply's BND.ADDR is variable length. Consuming the wrong number of bytes leaves the
-//     stream misaligned by a few octets, which does not fail here — it fails later, as a garbled
-//     first TLS record. The length is therefore derived from ATYP and an unknown ATYP is fatal.
-//
-// Addresses are sent as ATYP=0x03 (domain name) whenever the target is not already an IP literal,
-// so the proxy resolves. That is not a preference: this runtime exposes no resolver, and remote
-// resolution also keeps the target name off the local DNS path.
 
-import { ProxyError, ConfigError, codes, hex8 } from '../errors.js';
-import { ByteReader, ByteWriter, concat, utf8 } from '../util/bytes.js';
-import { tunnelReadable } from './tunnel.js';
+import { ConfigError, ProxyError, codes, hex8 } from '../errors.js';
+import { ByteReader, ByteWriter, concat, quietClose, utf8 } from '../util/bytes.js';
+import { dialSocket, raceAbort, tunnelFrom, validateTarget } from './tunnel.js';
 
 const VERSION = 0x05;
 const AUTH_VERSION = 0x01;
@@ -37,8 +25,8 @@ const REPLY = {
   0x08: 'address type not supported',
 };
 
-const isIpv4 = (h) => /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.test(h) &&
-  h.split('.').every((o) => Number(o) <= 255);
+const IPV4_RE = /^(?:0|[1-9]\d{0,2})(?:\.(?:0|[1-9]\d{0,2})){3}$/;
+const isIpv4 = (h) => IPV4_RE.test(h) && h.split('.').every((o) => Number(o) <= 255);
 
 /**
  * @typedef {object} Socks5Options
@@ -49,56 +37,62 @@ const isIpv4 = (h) => /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.test(h) &&
  */
 
 /**
- * Establish a SOCKS5 tunnel. Resolves with the tunnel duplex; every refusal (no acceptable
- * auth method, rejected credentials, non-zero reply code, unframeable reply) throws a
- * ProxyError naming the exact wire value the proxy sent.
- *
+ * Establish a SOCKS5 tunnel to `target` through `proxy`.
  * @param {Socks5Options} args
  * @returns {Promise<import('./http-connect.js').ProxyTunnel>}
  */
 export async function openSocks5({ proxy, target, connect, signal }) {
-  signal?.throwIfAborted?.();
+  validateTarget(target);
   const where = `${proxy.hostname}:${proxy.port}`;
 
-  let socket;
-  try {
-    socket = connect({ hostname: proxy.hostname, port: proxy.port }, {
-      secureTransport: 'starttls',
-      allowHalfOpen: false,
-    });
-  } catch (cause) {
-    throw new ProxyError(
-      codes.PROXY_UNREACHABLE,
-      `could not open a socket to SOCKS5 proxy ${where}: ${cause?.message ?? cause}`,
-      { proxy: where },
-    );
-  }
+  const socket = await dialSocket({
+    hostname: proxy.hostname,
+    port: proxy.port,
+    connect,
+    secureTransport: 'off',
+    signal,
+    label: `SOCKS5 proxy ${where}`,
+    detail: { proxy: where },
+  });
 
   let reader;
   let writer;
-  try {
-    if (socket.opened) await socket.opened;
-    reader = new ByteReader(socket.readable);
-    writer = new ByteWriter(socket.writable);
-
-    const method = await greet(reader, writer, proxy, where);
-    if (method === METHOD_USERPASS) await authenticate(reader, writer, proxy, where);
-
-    await request(reader, writer, target, where);
-    writer.releaseLock();
-    return tunnelFrom(socket, reader);
-  } catch (err) {
+  const cleanup = async (err) => {
     try {
       writer?.releaseLock();
       await reader?.cancel(err);
-      await socket.close?.();
     } catch {
-      /* socket already unusable */
+      /* ignore */
     }
+    await quietClose(socket);
+  };
+
+  try {
+    return await raceAbort(
+      signal,
+      (reason) => {
+        void cleanup(reason);
+      },
+      async () => {
+        reader = new ByteReader(socket.readable);
+        writer = new ByteWriter(socket.writable);
+
+        const method = await greet(reader, writer, proxy, where);
+        if (method === METHOD_USERPASS) await authenticate(reader, writer, proxy, where);
+
+        await request(reader, writer, target, where);
+        writer.releaseLock();
+        writer = null;
+        return tunnelFrom(socket, reader);
+      },
+    );
+  } catch (err) {
+    await cleanup(err);
     throw err;
   }
 }
 
+/** @private */
 async function greet(reader, writer, proxy, where) {
   const methods = proxy.username ? [METHOD_NONE, METHOD_USERPASS] : [METHOD_NONE];
   await writer.write(Uint8Array.from([VERSION, methods.length, ...methods]));
@@ -124,10 +118,6 @@ async function greet(reader, writer, proxy, where) {
       { proxy: where, offered: methods },
     );
   }
-  // Checked against what we actually OFFERED, not against what we could in principle implement.
-  // Testing the wider set let a server that answered 0x02 to a no-credentials greeting fall into
-  // the authentication step, where the client would put an empty-credential RFC 1929 message on
-  // the wire before failing — bytes that should never have been sent.
   if (!methods.includes(method)) {
     throw new ProxyError(
       codes.SOCKS5_NO_ACCEPTABLE_AUTH,
@@ -136,11 +126,10 @@ async function greet(reader, writer, proxy, where) {
       { proxy: where, method, offered: methods },
     );
   }
-  // A server may legitimately select no-auth even when we offered credentials; that is not an
-  // error, it simply means the credentials go unused.
   return method;
 }
 
+/** @private */
 async function authenticate(reader, writer, proxy, where) {
   const user = utf8(proxy.username);
   const pass = utf8(proxy.password ?? '');
@@ -178,6 +167,7 @@ async function authenticate(reader, writer, proxy, where) {
   }
 }
 
+/** @private */
 async function request(reader, writer, target, where) {
   await writer.write(
     concat([Uint8Array.from([VERSION, CMD_CONNECT, 0x00]), encodeAddress(target)]),
@@ -192,14 +182,6 @@ async function request(reader, writer, target, where) {
     );
   }
   const rep = head[1];
-  const atyp = head[3];
-
-  // The bound address must be drained even on failure, or a caller that retries on the same
-  // socket would read it as the next reply. Unknown ATYP means we cannot know how much to drain,
-  // which is exactly why it is fatal rather than ignorable.
-  const addrLen = await boundAddressLength(reader, atyp, where);
-  await readExactly(reader, addrLen + 2, 'SOCKS5 BND.ADDR and BND.PORT', where);
-
   if (rep !== 0x00) {
     throw new ProxyError(
       codes.SOCKS5_REPLY,
@@ -208,8 +190,11 @@ async function request(reader, writer, target, where) {
       { proxy: where, reply: rep, target: `${target.hostname}:${target.port}` },
     );
   }
+  const addrLen = await boundAddressLength(reader, head[3], where);
+  await readExactly(reader, addrLen + 2, 'SOCKS5 BND.ADDR and BND.PORT', where);
 }
 
+/** @private */
 async function boundAddressLength(reader, atyp, where) {
   if (atyp === ATYP.ipv4) return 4;
   if (atyp === ATYP.ipv6) return 16;
@@ -226,7 +211,7 @@ async function boundAddressLength(reader, atyp, where) {
 }
 
 /**
- * Encode DST.ADDR + DST.PORT. Prefers the domain form so the proxy resolves.
+ * Encode DST.ADDR + DST.PORT, preferring ATYP 0x03 (domain) for non-IP hostnames.
  * @param {{ hostname: string, port: number }} target
  * @returns {Uint8Array}
  */
@@ -253,10 +238,10 @@ export function encodeAddress(target) {
 }
 
 /**
- * Minimal IPv6 text parser: `::` compression and a trailing embedded IPv4 are both real.
- * Throws ConfigError on anything that does not expand to exactly 8 groups.
+ * Parse an IPv6 literal (with optional brackets, zone id, `::` compression, or embedded IPv4)
+ * into 16 network-order bytes.
  * @param {string} text
- * @returns {Uint8Array} the 16 address bytes
+ * @returns {Uint8Array}
  */
 export function parseIpv6(text) {
   let s = text.replace(/^\[|\]$/g, '');
@@ -264,15 +249,17 @@ export function parseIpv6(text) {
   if (zone !== -1) s = s.slice(0, zone);
 
   let tail = [];
+  let targetGroups = 8;
   const lastColon = s.lastIndexOf(':');
-  const maybeV4 = s.slice(lastColon + 1);
+  const maybeV4 = lastColon === -1 ? s : s.slice(lastColon + 1);
   if (maybeV4.includes('.')) {
-    if (!isIpv4(maybeV4)) {
+    if (lastColon === -1 || !isIpv4(maybeV4)) {
       throw new ConfigError(codes.CONFIG_INVALID, `"${text}" is not a valid IPv6 address`);
     }
     const o = maybeV4.split('.').map(Number);
     tail = [(o[0] << 8) | o[1], (o[2] << 8) | o[3]];
-    s = s.slice(0, lastColon + 1) + '0:0';
+    targetGroups = 6;
+    s = s[lastColon - 1] === ':' ? s.slice(0, lastColon + 1) : s.slice(0, lastColon);
   }
 
   const halves = s.split('::');
@@ -280,24 +267,25 @@ export function parseIpv6(text) {
     throw new ConfigError(codes.CONFIG_INVALID, `"${text}" has more than one "::"`);
   }
   const parse = (part) =>
-    part === '' ? [] : part.split(':').map((g) => {
-      if (!/^[0-9a-fA-F]{1,4}$/.test(g)) {
-        throw new ConfigError(codes.CONFIG_INVALID, `"${text}" has an invalid group "${g}"`);
-      }
-      return parseInt(g, 16);
-    });
+    part === ''
+      ? []
+      : part.split(':').map((g) => {
+          if (!/^[0-9a-fA-F]{1,4}$/.test(g)) {
+            throw new ConfigError(codes.CONFIG_INVALID, `"${text}" has an invalid group "${g}"`);
+          }
+          return parseInt(g, 16);
+        });
 
   let groups;
   if (halves.length === 2) {
     const head = parse(halves[0]);
     const rest = parse(halves[1]);
-    const fill = 8 - head.length - rest.length;
-    if (fill < 0) throw new ConfigError(codes.CONFIG_INVALID, `"${text}" has too many groups`);
-    groups = [...head, ...new Array(fill).fill(0), ...rest];
+    const fill = targetGroups - head.length - rest.length;
+    if (fill < 1) throw new ConfigError(codes.CONFIG_INVALID, `"${text}" has too many groups`);
+    groups = [...head, ...new Array(fill).fill(0), ...rest, ...tail];
   } else {
-    groups = parse(halves[0]);
+    groups = [...parse(halves[0]), ...tail];
   }
-  if (tail.length) groups = [...groups.slice(0, 6), ...tail].slice(0, 8);
   if (groups.length !== 8) {
     throw new ConfigError(
       codes.CONFIG_INVALID,
@@ -305,13 +293,14 @@ export function parseIpv6(text) {
     );
   }
   const out = new Uint8Array(16);
-  groups.forEach((g, i) => {
-    out[i * 2] = (g >> 8) & 0xff;
-    out[i * 2 + 1] = g & 0xff;
-  });
+  for (let i = 0; i < 8; i++) {
+    out[i * 2] = (groups[i] >> 8) & 0xff;
+    out[i * 2 + 1] = groups[i] & 0xff;
+  }
   return out;
 }
 
+/** @private */
 async function readExactly(reader, n, what, where) {
   try {
     return await reader.readExactly(n, what);
@@ -322,15 +311,4 @@ async function readExactly(reader, n, what, where) {
       { proxy: where, what },
     );
   }
-}
-
-/** Bytes that arrived alongside the reply are tunnel payload; the buffered reader carries them. */
-function tunnelFrom(socket, reader) {
-  return {
-    readable: tunnelReadable(socket, reader),
-    writable: socket.writable,
-    opened: socket.opened,
-    close: () => socket.close?.(),
-    socket,
-  };
 }

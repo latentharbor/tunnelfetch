@@ -335,3 +335,21 @@ test('the ChaCha20 suite is never offered by default', async () => {
   const { TLS13_CIPHERS } = await import('../../src/tls/constants.js');
   assert.ok(!TLS13_CIPHERS.includes(0x1303));
 });
+
+test('TLS 1.2 decrypt enforces MAX_PLAINTEXT (16384) and tags record_overflow', async () => {
+  const aead = await make12();
+  const oversizedBody = new Uint8Array(8 + MAX_PLAINTEXT + 1 + 16);
+  const hdr = concat([u8(23), u16(TLS12), u16(oversizedBody.byteLength)]);
+  const err = await rejectsWithCode(
+    () => aead.decrypt(0, oversizedBody, hdr),
+    codes.TLS_RECORD,
+    /exceeds 16384/,
+  );
+  assert.equal(err.detail.alert, 'record_overflow');
+});
+
+test('SMI Number sequence numbers work up to safe integer limit and refuse MAX_SAFE_INTEGER', async () => {
+  const iv = fromHex('0f1e2d3c4b5a69788796a5b4');
+  eq(buildNonce(iv, 0x123456789abc), buildNonce(iv, 0x123456789abcn));
+  await rejectsWithCode(async () => buildNonce(iv, Number.MAX_SAFE_INTEGER), codes.TLS_RECORD, /rekey/);
+});

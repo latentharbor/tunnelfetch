@@ -8,11 +8,22 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { Http2Connection } from '../../src/http2/connection.js';
+import { Http2Connection, Http2Retryable } from '../../src/http2/connection.js';
+import { LimitError, codes } from '../../src/errors.js';
+import { ByteReader } from '../../src/util/bytes.js';
 import { duplexPair } from '../_harness.js';
 import { h2Server, readBodyText } from './_server.js';
-import { FRAME } from '../../src/http2/constants.js';
-import { serializeFrame } from '../../src/http2/frames.js';
+import { FLAG, FRAME, H2_ERROR, SETTINGS } from '../../src/http2/constants.js';
+import {
+  goawayFrame,
+  parseGoaway,
+  readFrame,
+  rstStreamFrame,
+  serializeFrame,
+  settingsFrame,
+  windowUpdateFrame,
+} from '../../src/http2/frames.js';
+import { encodeHeaderBlock } from '../../src/http2/hpack.js';
 
 const enc = new TextEncoder();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -361,5 +372,376 @@ test('the advertised window is the one the replenish threshold uses', async () =
   // two sources cannot pass by accident.
   const { conn } = connect({ client: { settings: [[3, 100], [4, 65536], [2, 0]] } });
   assert.equal(conn._ourInitialWindow, 65536);
+  await conn.close();
+});
+
+// ------------------------------------------------------------------ Phase 1 security & protocol tests
+
+test('HEADERS with priority subtracts 5 bytes from first frame budget so payload never exceeds peerMaxFrameSize', async () => {
+  const { a, b } = duplexPair();
+  const conn = new Http2Connection(a, {
+    headersPriority: { exclusive: true, streamDependency: 0, weight: 255 },
+  });
+  const reader = new ByteReader(b.readable);
+  await reader.readExactly(24, 'preface');
+  await readFrame(reader); // SETTINGS
+  await readFrame(reader); // WINDOW_UPDATE
+
+  // Create a header block of length 16382 (<= 16384, but 16382 + 5 = 16387 > 16384!).
+  // Use random-ish uncompressible ASCII value so Huffman won't shrink it unexpectedly.
+  const bigVal = 'Z'.repeat(16370);
+  const reqP = conn.request({
+    ...GET,
+    headers: [['x-pad', bigVal]],
+  });
+  reqP.catch(() => {});
+
+  const f1 = await readFrame(reader, 16384);
+  assert.equal(f1.type, FRAME.HEADERS);
+  assert.ok(f1.payload.length <= 16384, `HEADERS payload ${f1.payload.length} exceeded 16384`);
+  assert.equal(f1.flags & FLAG.END_HEADERS, 0, 'must split into CONTINUATION when priority pushes over maxFrameSize');
+  const f2 = await readFrame(reader, 16384);
+  assert.equal(f2.type, FRAME.CONTINUATION);
+  assert.ok(f2.flags & FLAG.END_HEADERS);
+  await conn.close();
+});
+
+test('maxBodyBytes cancels stream with LIMIT_BODY and credits connection window back', async () => {
+  const { conn, server } = connect({ client: { initialWindowSize: 500, connectionWindow: 500 } });
+  const reqP = conn.request({ ...GET, maxBodyBytes: 100 });
+  await awaitRequest(server, 1);
+  await server.sendResponse(1, [{ name: ':status', value: '200' }]);
+  const res = await reqP;
+  await server.sendData(1, new Uint8Array(60), false);
+  await server.sendData(1, new Uint8Array(60), true); // 120 > 100
+
+  await assert.rejects(
+    () => readBodyText(res.body),
+    (e) => e instanceof LimitError && e.code === codes.LIMIT_BODY,
+  );
+  // Connection remains healthy and connection window was credited back.
+  const p2 = conn.request(GET);
+  await awaitRequest(server, 3);
+  await server.sendResponse(3, [{ name: ':status', value: '200' }], { endStream: true });
+  assert.equal((await p2).status, 200);
+  await conn.close();
+});
+
+test('cancelling/resetting streams with unread queued DATA credits connection window back', async () => {
+  const { conn, server } = connect({ client: { initialWindowSize: 200, connectionWindow: 200 } });
+  const reqP = conn.request(GET);
+  await awaitRequest(server, 1);
+  await server.sendResponse(1, [{ name: ':status', value: '200' }]);
+  const res = await reqP;
+  await server.sendData(1, new Uint8Array(150), false);
+  await sleep(15);
+  // Cancel WITHOUT reading the 150 queued bytes; connection WINDOW_UPDATE must be emitted (>= 100 threshold).
+  const wu = server.waitForFrame((f) => f.type === FRAME.WINDOW_UPDATE && f.streamId === 0);
+  await res.body.cancel();
+  await wu;
+  await conn.close();
+});
+
+test('receive window accuracy: peer overrunning advertised window before WINDOW_UPDATE fails and no WINDOW_UPDATE after recvEnded', async () => {
+  const { conn, server } = connect({ client: { initialWindowSize: 100, connectionWindow: 200 } });
+  const p1 = conn.request(GET);
+  await awaitRequest(server, 1);
+  await server.sendResponse(1, [{ name: ':status', value: '200' }]);
+  const res1 = await p1;
+  // Send 40 bytes (below threshold 50) and read them — NO stream WINDOW_UPDATE is sent yet.
+  await server.sendData(1, new Uint8Array(40), false);
+  const reader = res1.body.getReader();
+  assert.equal((await reader.read()).value.byteLength, 40);
+  // Peer now only has 60 bytes of advertised window left; sending 70 overruns it!
+  await server.sendData(1, new Uint8Array(70), false);
+  await assert.rejects(
+    () => reader.read(),
+    (e) => e.code === codes.HTTP2_FLOW_CONTROL,
+  );
+
+  // Separate stream: END_STREAM arrives before consumer drains; no stream WINDOW_UPDATE is sent.
+  const p2 = conn.request(GET);
+  await awaitRequest(server, 3);
+  await server.sendResponse(3, [{ name: ':status', value: '200' }]);
+  const res2 = await p2;
+  await server.sendData(3, new Uint8Array(80), true);
+  assert.equal((await readBodyText(res2.body)).length, 80);
+  await sleep(20);
+  const s3Updates = server.events.filter((e) => e.kind === 'window_update' && e.streamId === 3);
+  assert.equal(s3Updates.length, 0, 'no WINDOW_UPDATE should be sent after recvEnded');
+  await conn.close();
+});
+
+test('peer lowering SETTINGS_HEADER_TABLE_SIZE triggers Dynamic Table Size Update prefix on next request', async () => {
+  const { a, b } = duplexPair();
+  const conn = new Http2Connection(a, {});
+  const reader = new ByteReader(b.readable);
+  const writer = b.writable.getWriter();
+  await reader.readExactly(24, 'preface');
+  await readFrame(reader); // client SETTINGS
+  await readFrame(reader); // client WINDOW_UPDATE
+
+  // Server sends SETTINGS lowering HEADER_TABLE_SIZE to 256.
+  await writer.write(settingsFrame([[SETTINGS.HEADER_TABLE_SIZE, 256]]));
+  await readFrame(reader); // client SETTINGS ACK
+
+  const reqP = conn.request(GET);
+  reqP.catch(() => {});
+  const hdr = await readFrame(reader);
+  assert.equal(hdr.type, FRAME.HEADERS);
+  assert.equal(hdr.payload[0] & 0xe0, 0x20, 'header block must start with Dynamic Table Size Update (0x20)');
+  await conn.close();
+});
+
+test('SETTINGS_INITIAL_WINDOW_SIZE causing stream sendWindow > 2^31-1 fails connection with FLOW_CONTROL_ERROR', async () => {
+  const { conn, server } = connect();
+  const reqP = conn.request(GET);
+  reqP.catch(() => {});
+  await awaitRequest(server, 1);
+  // Raise stream 1 send window to MAX_WINDOW, then raise SETTINGS_INITIAL_WINDOW_SIZE by +10 to overflow it.
+  await server.sendWindowUpdate(1, 0x7fffffff - 65535);
+  await server.sendSettings([[SETTINGS.INITIAL_WINDOW_SIZE, 65535 + 10]]);
+  await sleep(20);
+  assert.ok(conn._fatal);
+  assert.equal(conn._fatal.code, codes.HTTP2_FLOW_CONTROL);
+  await conn.close();
+});
+
+test('onDrain fires on GOAWAY without firing onClose; onClose fires once only on actual teardown', async () => {
+  let drainCalls = 0;
+  let closeCalls = 0;
+  const { conn, server } = connect({
+    client: {
+      onDrain: () => { drainCalls++; },
+      onClose: () => { closeCalls++; },
+    },
+  });
+  const p1 = conn.request(GET);
+  await awaitRequest(server, 1);
+  await server.sendGoaway(1, H2_ERROR.NO_ERROR);
+  await sleep(20);
+  assert.equal(drainCalls, 1, 'onDrain must fire on GOAWAY');
+  assert.equal(closeCalls, 0, 'onClose must NOT fire while draining');
+
+  // Stream 1 still completes cleanly.
+  await server.sendResponse(1, [{ name: ':status', value: '200' }], { endStream: true });
+  assert.equal((await p1).status, 200);
+  assert.equal(closeCalls, 0, 'onClose still waits until connection actually terminates');
+
+  await conn.close();
+  await conn.close();
+  assert.equal(closeCalls, 1, 'onClose must fire at most once on teardown');
+});
+
+test('AbortSignal listener is removed when stream completes cleanly', async () => {
+  const { conn, server } = connect();
+  const ac = new AbortController();
+  let removed = 0;
+  const origRemove = ac.signal.removeEventListener.bind(ac.signal);
+  ac.signal.removeEventListener = (...args) => {
+    removed++;
+    return origRemove(...args);
+  };
+  const p = conn.request({ ...GET, signal: ac.signal });
+  await awaitRequest(server, 1);
+  await server.sendResponse(1, [{ name: ':status', value: '200' }], { endStream: true });
+  await p;
+  assert.equal(removed, 1, 'abort listener must be removed on stream completion');
+  await conn.close();
+});
+
+test('control-frame flood (>64 queued PINGs) terminates the connection', async () => {
+  const { a, b } = duplexPair();
+  // Create a slow writable that blocks writes so PING ACKs queue up.
+  let releaseWrite;
+  const blockedWritable = new WritableStream({
+    write() {
+      return new Promise((r) => {
+        if (!releaseWrite) releaseWrite = r;
+      });
+    },
+  });
+  const conn = new Http2Connection({ readable: a.readable, writable: blockedWritable });
+  const writer = b.writable.getWriter();
+  await writer.write(settingsFrame([]));
+  const ping = serializeFrame(FRAME.PING, 0, 0, new Uint8Array(8));
+  for (let i = 0; i < 70; i++) {
+    if (conn._fatal) break;
+    try {
+      await writer.write(ping);
+    } catch {
+      break;
+    }
+  }
+  await sleep(20);
+  assert.ok(conn._fatal, 'control-frame flood must fail the connection');
+  assert.equal(conn._fatal.code, codes.HTTP2_PROTOCOL);
+  if (releaseWrite) releaseWrite();
+  await conn.close();
+});
+
+test('transport write error propagates to connection death instead of being swallowed', async () => {
+  const { a } = duplexPair();
+  const brokenWritable = new WritableStream({
+    write() {
+      throw new Error('broken pipe');
+    },
+  });
+  const conn = new Http2Connection({ readable: a.readable, writable: brokenWritable });
+  await sleep(20);
+  assert.ok(conn._fatal, 'write failure must kill the connection');
+  assert.equal(conn._fatal.code, codes.HTTP2_PROTOCOL);
+  await conn.close();
+});
+
+test('protocol state checks: initial SETTINGS ACK, PRIORITY stream 0, GOAWAY non-zero & monotonic, idle frames, stream exhaustion', async () => {
+  // 1. Initial server frame SETTINGS with ACK flag -> PROTOCOL_ERROR
+  {
+    const { a, b } = duplexPair();
+    const conn = new Http2Connection(a);
+    const reader = new ByteReader(b.readable);
+    await reader.readExactly(24, 'preface');
+    const w = b.writable.getWriter();
+    await w.write(settingsFrame([], true));
+    await sleep(20);
+    assert.equal(conn._fatal?.code, codes.HTTP2_PROTOCOL);
+    await conn.close();
+  }
+  // 2. PRIORITY on stream 0 -> PROTOCOL_ERROR
+  {
+    const { conn, server } = connect();
+    await server.ready;
+    await server.sendRaw(serializeFrame(FRAME.PRIORITY, 0, 0, new Uint8Array(5)));
+    await sleep(20);
+    assert.equal(conn._fatal?.code, codes.HTTP2_PROTOCOL);
+    await conn.close();
+  }
+  // 3. GOAWAY on stream !== 0 -> PROTOCOL_ERROR
+  {
+    const { conn, server } = connect();
+    await server.ready;
+    await server.sendRaw(serializeFrame(FRAME.GOAWAY, 0, 1, new Uint8Array(8)));
+    await sleep(20);
+    assert.equal(conn._fatal?.code, codes.HTTP2_PROTOCOL);
+    await conn.close();
+  }
+  // 4. Non-monotonic GOAWAY lastStreamId increase -> PROTOCOL_ERROR
+  {
+    const { conn, server } = connect();
+    await server.ready;
+    await server.sendGoaway(1, H2_ERROR.NO_ERROR);
+    await server.sendGoaway(3, H2_ERROR.NO_ERROR);
+    await sleep(20);
+    assert.equal(conn._fatal?.code, codes.HTTP2_PROTOCOL);
+    await conn.close();
+  }
+  // 5. Idle stream frames (DATA / RST_STREAM / WINDOW_UPDATE on unopened stream 99) -> PROTOCOL_ERROR
+  for (const frame of [
+    serializeFrame(FRAME.DATA, 0, 99, new Uint8Array(1)),
+    rstStreamFrame(99, H2_ERROR.CANCEL),
+    windowUpdateFrame(99, 10),
+  ]) {
+    const { conn, server } = connect();
+    await server.ready;
+    await server.sendRaw(frame);
+    await sleep(20);
+    assert.equal(conn._fatal?.code, codes.HTTP2_PROTOCOL);
+    await conn.close();
+  }
+  // 6. Stream ID exhaustion in request()
+  {
+    const { conn } = connect();
+    conn._nextStreamId = 0x80000001;
+    assert.throws(() => conn.request(GET), (e) => e instanceof Http2Retryable);
+    await conn.close();
+  }
+});
+
+test('response header & body state validation: status < 100, 101, >8 1xx, bodiless DATA, control chars, trailer te, DATA/HEADERS after END_STREAM', async () => {
+  // status < 100 and 101
+  for (const badStatus of ['099', '101']) {
+    const { conn, server } = connect();
+    const p = conn.request(GET);
+    await awaitRequest(server, 1);
+    await server.sendResponse(1, [{ name: ':status', value: badStatus }], { endStream: true });
+    await assert.rejects(p, (e) => e.code === codes.HTTP2_HEADER);
+    await conn.close();
+  }
+  // > 8 interim 1xx responses
+  {
+    const { conn, server } = connect();
+    const p = conn.request(GET);
+    await awaitRequest(server, 1);
+    for (let i = 0; i < 9; i++) {
+      await server.sendResponse(1, [{ name: ':status', value: '103' }]);
+    }
+    await assert.rejects(p, (e) => e.code === codes.HTTP2_HEADER);
+    await conn.close();
+  }
+  // Non-empty DATA on 204
+  {
+    const { conn, server } = connect();
+    const p = conn.request(GET);
+    await awaitRequest(server, 1);
+    await server.sendResponse(1, [{ name: ':status', value: '204' }]);
+    const res = await p;
+    await server.sendData(1, enc.encode('illegal'), true);
+    await assert.rejects(() => readBodyText(res.body), (e) => e.code === codes.HTTP2_PROTOCOL);
+    await conn.close();
+  }
+  // Header value with CR/LF and non-token header name
+  for (const badHdr of [{ name: 'x-ok', value: 'a\r\nb' }, { name: 'bad(name)', value: 'v' }]) {
+    const { conn, server } = connect();
+    const p = conn.request(GET);
+    await awaitRequest(server, 1);
+    await server.sendResponse(1, [{ name: ':status', value: '200' }, badHdr], { endStream: true });
+    await assert.rejects(p, (e) => e.code === codes.HTTP2_HEADER);
+    await conn.close();
+  }
+  // Trailer te !== 'trailers'
+  {
+    const { conn, server } = connect();
+    const p = conn.request(GET);
+    await awaitRequest(server, 1);
+    await server.sendResponse(1, [{ name: ':status', value: '200' }]);
+    const res = await p;
+    await server.sendTrailers(1, [{ name: 'te', value: 'gzip' }]);
+    await assert.rejects(() => readBodyText(res.body), (e) => e.code === codes.HTTP2_TRAILER);
+    await conn.close();
+  }
+  // DATA after END_STREAM while upload keeps stream open (half-closed remote)
+  {
+    const { conn, server } = connect();
+    const p = conn.request({ ...GET, method: 'POST', body: new Uint8Array(70000) });
+    await awaitRequest(server, 1);
+    await server.sendResponse(1, [{ name: ':status', value: '200' }], { endStream: true });
+    await p;
+    const rstP = server.waitForFrame((f) => f.type === FRAME.RST_STREAM && f.streamId === 1);
+    await server.sendData(1, enc.encode('late'), false);
+    const rst = await rstP;
+    assert.equal(rst.streamId, 1);
+    await conn.close();
+  }
+});
+
+test('opts.settings honors custom SETTINGS_MAX_FRAME_SIZE and last-value-wins INITIAL_WINDOW_SIZE', async () => {
+  const { conn, server } = connect({
+    client: {
+      settings: [
+        [SETTINGS.INITIAL_WINDOW_SIZE, 1000],
+        [SETTINGS.INITIAL_WINDOW_SIZE, 32768],
+        [SETTINGS.MAX_FRAME_SIZE, 32768],
+      ],
+    },
+  });
+  assert.equal(conn._ourInitialWindow, 32768);
+  assert.equal(conn._ourMaxFrameSize, 32768);
+  const p = conn.request(GET);
+  await awaitRequest(server, 1);
+  await server.sendResponse(1, [{ name: ':status', value: '200' }]);
+  const res = await p;
+  // Server sends a 20000-byte DATA frame (> 16384 default, <= 32768 advertised).
+  await server.sendData(1, new Uint8Array(20000).fill(65), true);
+  assert.equal((await readBodyText(res.body)).length, 20000);
   await conn.close();
 });

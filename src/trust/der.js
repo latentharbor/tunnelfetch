@@ -1,15 +1,6 @@
-// ASN.1 DER reader.
-//
-// This feeds signature verification, so exactness is the whole point: every element carries the
-// byte range of its full encoding AND of its content, and callers verify signatures over slices
-// of the ORIGINAL buffer. Nothing here re-encodes, ever — a re-encoder that "fixes" anything is a
-// forgery laundromat.
-//
-// DER, not BER. BER's flexibilities (indefinite lengths, non-minimal lengths, constructed
-// strings) are exactly the degrees of freedom historical certificate forgeries lived in, so each
-// one is rejected by name rather than tolerated. Every rejection says where and why, because a
-// parse failure in a certificate is either a broken CA or an attack, and both deserve a precise
-// log line.
+// Strict ASN.1 DER reader.
+// Every element carries exact byte ranges into the caller's original buffer so signatures are
+// verified over peer-supplied slices without re-encoding. BER flexibilities are rejected.
 
 import { CertificateError, codes } from '../errors.js';
 
@@ -40,9 +31,7 @@ export const CLS = { UNIVERSAL: 0, APPLICATION: 1, CONTEXT: 2, PRIVATE: 3 };
 const TAG_NAME = Object.fromEntries(Object.entries(TAG).map(([k, v]) => [v, k]));
 
 /**
- * One decoded tag-length-value element, as byte ranges into the ORIGINAL buffer. Every reader
- * in the trust layer passes these around instead of slices precisely so that signature checks
- * always run over the peer's own bytes.
+ * One decoded tag-length-value element, as byte ranges into the original buffer.
  * @typedef {object} Tlv
  * @property {number} cls tag class, per {@link CLS}
  * @property {boolean} constructed
@@ -76,10 +65,7 @@ export function parseError(offset, message) {
 }
 
 /**
- * Read one TLV starting at `offset`. Returns byte ranges only — content is always a subarray of
- * the caller's original buffer, never a copy, so signatures can be verified over the same bytes
- * the peer sent.
- *
+ * Read one TLV starting at `offset` as byte ranges into `bytes`.
  * @param {Uint8Array} bytes
  * @param {number} offset
  * @returns {Tlv}
@@ -93,7 +79,6 @@ export function readTlv(bytes, offset) {
   let tag = first & 0x1f;
   let p = offset + 1;
   if (tag === 0x1f) {
-    // High tag number form: base-128, minimal, terminated by a byte without the high bit.
     tag = 0;
     if (p < len && bytes[p] === 0x80) {
       throw parseError(p, 'non-minimal multi-byte tag number (leading 0x80)');
@@ -113,8 +98,6 @@ export function readTlv(bytes, offset) {
   if (l0 < 0x80) {
     contentLen = l0;
   } else if (l0 === 0x80) {
-    // Indefinite length is BER-only. In DER it is illegal, and accepting it would let an attacker
-    // move element boundaries around — the classic constructed-string forgery.
     throw parseError(p - 1, 'indefinite length is not allowed in DER');
   } else if (l0 === 0xff) {
     throw parseError(p - 1, 'reserved length byte 0xff');
@@ -156,17 +139,17 @@ export function readTlv(bytes, offset) {
 /** The content bytes of a TLV, as a subarray of the original buffer. */
 /** @type {(bytes: Uint8Array, tlv: Tlv) => Uint8Array} */
 export const content = (bytes, tlv) => bytes.subarray(tlv.contentStart, tlv.contentEnd);
+
 /** The full element (tag + length + content), as a subarray of the original buffer. */
 /** @type {(bytes: Uint8Array, tlv: Tlv) => Uint8Array} */
 export const element = (bytes, tlv) => bytes.subarray(tlv.start, tlv.end);
 
 /**
- * Assert a TLV has the given shape, with an error naming expected vs got at the offset.
+ * Assert a TLV has the given shape, throwing a descriptive DER error on mismatch.
  * @param {Tlv} tlv
- * @param {{ cls?: number, tag: number, constructed?: boolean }} shape omitted `constructed`
- *   accepts either form
+ * @param {{ cls?: number, tag: number, constructed?: boolean }} shape
  * @param {string} what
- * @returns {Tlv} the same tlv, for chaining into a reader
+ * @returns {Tlv}
  */
 export function expectTlv(tlv, { cls = CLS.UNIVERSAL, tag, constructed }, what) {
   const wrongShape = constructed !== undefined && tlv.constructed !== constructed;
@@ -193,9 +176,7 @@ export function readSequence(bytes, offset, what = 'SEQUENCE') {
 }
 
 /**
- * Parse the content of a constructed element into its immediate children, requiring them to fill
- * the content exactly. Trailing bytes inside a container are as suspicious as trailing bytes
- * after the certificate.
+ * Parse the immediate children of a constructed element, requiring them to fill it exactly.
  * @param {Uint8Array} bytes
  * @param {Tlv} tlv
  * @param {string} [what]
@@ -210,8 +191,10 @@ export function children(bytes, tlv, what = tagName(tlv.cls, tlv.tag)) {
   while (p < tlv.contentEnd) {
     const child = readTlv(bytes, p);
     if (child.end > tlv.contentEnd) {
-      throw parseError(child.start,
-        `child overruns enclosing ${what} (ends ${child.end} > ${tlv.contentEnd})`);
+      throw parseError(
+        child.start,
+        `child overruns enclosing ${what} (ends ${child.end} > ${tlv.contentEnd})`,
+      );
     }
     out.push(child);
     p = child.end;
@@ -234,14 +217,78 @@ export function readAll(bytes, what = 'top-level element') {
 }
 
 /**
- * INTEGER: returns the raw big-endian content and, when it fits a safe JS number, the value.
- * DER minimality: the first nine bits must not be all-zero or all-one, else a shorter encoding
- * exists. Laxness here would let two different byte strings claim the same serial number.
+ * Read a single top-level constructed SEQUENCE and reject trailing bytes.
+ * @param {Uint8Array} bytes
+ * @param {string} [what]
+ * @returns {Tlv}
+ */
+export function readAllSequence(bytes, what = 'SEQUENCE') {
+  return expectTlv(readAll(bytes, what), { tag: TAG.SEQUENCE, constructed: true }, what);
+}
+
+/**
+ * Unwrap an EXPLICIT context-tagged wrapper: requires constructed and exactly one inner TLV.
+ * @param {Uint8Array} bytes
+ * @param {Tlv} wrap
+ * @param {string} what
+ * @returns {Tlv}
+ */
+export function readExplicit(bytes, wrap, what) {
+  if (!wrap.constructed) {
+    throw parseError(wrap.start, `${what} must be constructed (EXPLICIT)`);
+  }
+  if (wrap.contentStart === wrap.contentEnd) {
+    throw parseError(wrap.start, `empty EXPLICIT wrapper for ${what}`);
+  }
+  const inner = readTlv(bytes, wrap.contentStart);
+  if (inner.end !== wrap.contentEnd) {
+    throw parseError(inner.end, `trailing bytes in ${what}`);
+  }
+  return inner;
+}
+
+/**
+ * Read an EXPLICIT-wrapped `SEQUENCE OF Extension`, rejecting empty lists, explicit
+ * `critical FALSE`, and duplicate OIDs.
+ * @param {Uint8Array} bytes
+ * @param {Tlv} wrapper
+ * @param {string} [what]
+ * @returns {Array<{ oid: string, critical: boolean, valueBytes: Uint8Array, tlv: Tlv }>}
+ */
+export function readExtensions(bytes, wrapper, what = 'Extensions') {
+  const listTlv = readExplicit(bytes, wrapper, what);
+  expectTlv(listTlv, { tag: TAG.SEQUENCE, constructed: true }, what);
+  const extTlvs = children(bytes, listTlv, what);
+  if (extTlvs.length === 0) throw parseError(listTlv.start, `empty ${what} sequence`);
+  const seen = new Set();
+  const out = [];
+  for (const extTlv of extTlvs) {
+    expectTlv(extTlv, { tag: TAG.SEQUENCE, constructed: true }, 'Extension');
+    const parts = children(bytes, extTlv, 'Extension');
+    if (parts.length < 2 || parts.length > 3) {
+      throw parseError(extTlv.start, 'Extension must be { extnID, critical?, extnValue }');
+    }
+    const oid = readOid(bytes, parts[0], 'extnID');
+    let critical = false;
+    if (parts.length === 3) {
+      critical = readBoolean(bytes, parts[1], 'critical');
+      if (!critical) throw parseError(parts[1].start, 'critical FALSE must be omitted in DER');
+    }
+    const valueTlv = parts[parts.length - 1];
+    expectTlv(valueTlv, { tag: TAG.OCTET_STRING, constructed: false }, 'extnValue');
+    if (seen.has(oid)) throw parseError(extTlv.start, `duplicate extension ${oid} in ${what}`);
+    seen.add(oid);
+    out.push({ oid, critical, valueBytes: content(bytes, valueTlv), tlv: extTlv });
+  }
+  return out;
+}
+
+/**
+ * INTEGER: enforces DER minimality; `value` is null when negative or wider than safe JS integers.
  * @param {Uint8Array} bytes
  * @param {Tlv} tlv
  * @param {string} [what]
- * @returns {{ bytes: Uint8Array, value: number | null, negative: boolean }} `value` is null
- *   when the magnitude does not fit a safe number (serials routinely do not)
+ * @returns {{ bytes: Uint8Array, value: number | null, negative: boolean }}
  */
 export function readInteger(bytes, tlv, what = 'INTEGER') {
   expectTlv(tlv, { tag: TAG.INTEGER, constructed: false }, what);
@@ -259,25 +306,24 @@ export function readInteger(bytes, tlv, what = 'INTEGER') {
   let value = null;
   if (!negative && (c.byteLength < 7 || (c.byteLength === 7 && c[0] < 0x20))) {
     value = 0;
-    for (const b of c) value = value * 256 + b;
+    for (let i = 0; i < c.byteLength; i++) value = value * 256 + c[i];
   }
   return { bytes: c, value, negative };
 }
 
 /**
- * OBJECT IDENTIFIER to dotted string. Sub-identifiers are base-128 and must be minimal: a leading
- * 0x80 continuation byte is a second spelling of the same OID, and two spellings of one identity
- * is how "unknown critical extension" checks get bypassed.
+ * OBJECT IDENTIFIER to dotted string. Rejects non-minimal base-128 sub-identifiers and overflows.
  * @param {Uint8Array} bytes
  * @param {Tlv} tlv
  * @param {string} [what]
- * @returns {string} dotted form, e.g. '2.5.29.15'
+ * @returns {string}
  */
 export function readOid(bytes, tlv, what = 'OBJECT IDENTIFIER') {
   expectTlv(tlv, { tag: TAG.OID, constructed: false }, what);
   const c = content(bytes, tlv);
   if (c.byteLength === 0) throw parseError(tlv.start, `empty ${what}`);
-  const arcs = [];
+  const arcs = [0, 0];
+  let hasFirst = false;
   let value = 0;
   let inSub = false;
   for (let i = 0; i < c.byteLength; i++) {
@@ -286,27 +332,30 @@ export function readOid(bytes, tlv, what = 'OBJECT IDENTIFIER') {
       throw parseError(tlv.contentStart + i, `non-minimal sub-identifier in ${what} (leading 0x80)`);
     }
     inSub = true;
-    if (value > 0x3ffffffffffff) {
+    // 0x3fffffffffff = 2^46 - 1; (2^46 - 1) * 128 + 127 = 2^53 - 1 = Number.MAX_SAFE_INTEGER.
+    if (value > 0x3fffffffffff) {
       throw parseError(tlv.contentStart + i, `sub-identifier in ${what} too large, refusing`);
     }
     value = value * 128 + (b & 0x7f);
     if ((b & 0x80) === 0) {
-      arcs.push(value);
+      if (!hasFirst) {
+        const x = value < 40 ? 0 : value < 80 ? 1 : 2;
+        arcs[0] = x;
+        arcs[1] = value - x * 40;
+        hasFirst = true;
+      } else {
+        arcs.push(value);
+      }
       value = 0;
       inSub = false;
     }
   }
   if (inSub) throw parseError(tlv.end, `truncated sub-identifier in ${what}`);
-  const first = arcs[0];
-  // The first two arcs share one sub-identifier: 40*X+Y, with X capped at 2.
-  const x = first < 40 ? 0 : first < 80 ? 1 : 2;
-  const y = first - x * 40;
-  return [x, y, ...arcs.slice(1)].join('.');
+  return arcs.join('.');
 }
 
 /**
- * BIT STRING: unused-bit count + payload. DER additionally requires the unused bits themselves to
- * be zero — a nonzero padding bit is another two-spellings ambiguity.
+ * BIT STRING: unused-bit count + payload, enforcing zero padding bits.
  * @param {Uint8Array} bytes
  * @param {Tlv} tlv
  * @param {string} [what]
@@ -330,7 +379,7 @@ export function readBitString(bytes, tlv, what = 'BIT STRING') {
 }
 
 /**
- * BOOLEAN. DER: content is exactly one byte, 0x00 or 0xff.
+ * BOOLEAN. DER requires exactly 0x00 or 0xff.
  * @param {Uint8Array} bytes
  * @param {Tlv} tlv
  * @param {string} [what]
@@ -347,70 +396,79 @@ export function readBoolean(bytes, tlv, what = 'BOOLEAN') {
 }
 
 const isDigit = (b) => b >= 0x30 && b <= 0x39;
+const DAYS_IN_MONTH = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
 
-function timeError(tlv, kind, text) {
+function timeError(tlv, kind, raw) {
+  let text = '';
+  for (let i = 0; i < raw.byteLength; i++) text += String.fromCharCode(raw[i]);
   return parseError(tlv.start, `malformed ${kind} "${text}"`);
 }
 
-/** Days per month, with February resolved against the Gregorian leap rule. */
 function daysInMonth(y, m) {
-  if (m === 2) return y % 4 === 0 && (y % 100 !== 0 || y % 400 === 0) ? 29 : 28;
-  return [31, 0, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][m - 1];
+  if (m === 2 && y % 4 === 0 && (y % 100 !== 0 || y % 400 === 0)) return 29;
+  return DAYS_IN_MONTH[m - 1];
 }
 
-function toEpochMs(tlv, kind, text, y, mo, d, h, mi, s) {
-  if (mo < 1 || mo > 12) throw timeError(tlv, kind, text);
-  if (d < 1 || d > daysInMonth(y, mo)) throw timeError(tlv, kind, text);
-  // 60 would be a leap second; Date.UTC silently rolls it into the next minute, which is a
-  // different instant than encoded. RFC 5280 profiles do not emit leap seconds, so reject.
-  if (h > 23 || mi > 59 || s > 59) throw timeError(tlv, kind, text);
-  return Date.UTC(y, mo - 1, d, h, mi, s);
+function readAsn1Time(bytes, tlv, expectedTag, digitCount, what) {
+  expectTlv(tlv, { tag: expectedTag, constructed: false }, what);
+  const c = content(bytes, tlv);
+  if (c.byteLength !== digitCount + 1 || c[digitCount] !== 0x5a /* Z */) {
+    throw timeError(tlv, what, c);
+  }
+  for (let i = 0; i < digitCount; i++) if (!isDigit(c[i])) throw timeError(tlv, what, c);
+  const pair = (i) => (c[i] - 0x30) * 10 + (c[i + 1] - 0x30);
+  let y;
+  let off;
+  if (digitCount === 12) {
+    const yy = pair(0);
+    y = yy >= 50 ? 1900 + yy : 2000 + yy;
+    off = 2;
+  } else {
+    y = pair(0) * 100 + pair(2);
+    off = 4;
+  }
+  const mo = pair(off);
+  const d = pair(off + 2);
+  const h = pair(off + 4);
+  const mi = pair(off + 6);
+  const s = pair(off + 8);
+  if (mo < 1 || mo > 12 || d < 1 || d > daysInMonth(y, mo) || h > 23 || mi > 59 || s > 59) {
+    throw timeError(tlv, what, c);
+  }
+  let ms = Date.UTC(y, mo - 1, d, h, mi, s);
+  if (y < 100) {
+    // Date.UTC maps years 0..99 to 1900..1999; setUTCFullYear preserves 0000..0099.
+    const dt = new Date(ms);
+    dt.setUTCFullYear(y);
+    ms = dt.getTime();
+  }
+  return ms;
 }
 
 /**
- * UTCTime, RFC 5280 profile: exactly YYMMDDHHMMSSZ. Seconds are mandatory, the zone is mandatory
- * and must be Z, and fractional seconds do not exist in this profile. The two-digit year pivots
- * at 50: 50..99 map to 19xx, 00..49 to 20xx (RFC 5280 s4.1.2.5.1).
+ * UTCTime (RFC 5280 s4.1.2.5.1): YYMMDDHHMMSSZ, pivot at 50.
  * @param {Uint8Array} bytes
  * @param {Tlv} tlv
  * @param {string} [what]
  * @returns {number} epoch ms UTC
  */
 export function readUtcTime(bytes, tlv, what = 'UTCTime') {
-  expectTlv(tlv, { tag: TAG.UTC_TIME, constructed: false }, what);
-  const c = content(bytes, tlv);
-  let text = '';
-  for (const b of c) text += String.fromCharCode(b);
-  if (c.byteLength !== 13 || c[12] !== 0x5a /* Z */) throw timeError(tlv, what, text);
-  for (let i = 0; i < 12; i++) if (!isDigit(c[i])) throw timeError(tlv, what, text);
-  const n = (i) => (c[i] - 0x30) * 10 + (c[i + 1] - 0x30);
-  const yy = n(0);
-  const year = yy >= 50 ? 1900 + yy : 2000 + yy;
-  return toEpochMs(tlv, what, text, year, n(2), n(4), n(6), n(8), n(10));
+  return readAsn1Time(bytes, tlv, TAG.UTC_TIME, 12, what);
 }
 
 /**
- * GeneralizedTime, RFC 5280 profile: exactly YYYYMMDDHHMMSSZ. Fractional seconds are explicitly
- * forbidden by RFC 5280 s4.1.2.5.2, and allowing them would give one instant many encodings.
+ * GeneralizedTime (RFC 5280 s4.1.2.5.2): YYYYMMDDHHMMSSZ, no fractional seconds.
  * @param {Uint8Array} bytes
  * @param {Tlv} tlv
  * @param {string} [what]
  * @returns {number} epoch ms UTC
  */
 export function readGeneralizedTime(bytes, tlv, what = 'GeneralizedTime') {
-  expectTlv(tlv, { tag: TAG.GENERALIZED_TIME, constructed: false }, what);
-  const c = content(bytes, tlv);
-  let text = '';
-  for (const b of c) text += String.fromCharCode(b);
-  if (c.byteLength !== 15 || c[14] !== 0x5a /* Z */) throw timeError(tlv, what, text);
-  for (let i = 0; i < 14; i++) if (!isDigit(c[i])) throw timeError(tlv, what, text);
-  const n = (i) => (c[i] - 0x30) * 10 + (c[i + 1] - 0x30);
-  const year = n(0) * 100 + n(2);
-  return toEpochMs(tlv, what, text, year, n(4), n(6), n(8), n(10), n(12));
+  return readAsn1Time(bytes, tlv, TAG.GENERALIZED_TIME, 14, what);
 }
 
 /**
- * Either time type, as used by Validity and by name-constraint-free consumers.
+ * Either UTCTime or GeneralizedTime.
  * @param {Uint8Array} bytes
  * @param {Tlv} tlv
  * @param {string} [what]
@@ -419,24 +477,29 @@ export function readGeneralizedTime(bytes, tlv, what = 'GeneralizedTime') {
 export function readTime(bytes, tlv, what = 'Time') {
   if (tlv.tag === TAG.UTC_TIME) return readUtcTime(bytes, tlv, what);
   if (tlv.tag === TAG.GENERALIZED_TIME) return readGeneralizedTime(bytes, tlv, what);
-  throw parseError(tlv.start,
-    `expected UTCTime or GeneralizedTime for ${what}, got ${tagName(tlv.cls, tlv.tag)}`);
+  throw parseError(
+    tlv.start,
+    `expected UTCTime or GeneralizedTime for ${what}, got ${tagName(tlv.cls, tlv.tag)}`,
+  );
 }
 
 const utf8Decoder = new TextDecoder('utf-8', { fatal: true });
 
 /**
- * Directory string types. Each type's alphabet is enforced — a PrintableString smuggling bytes
- * outside its charset is two parsers disagreeing about one name.
- *
- * TeletexString is decoded as Latin-1: its real charset (T.61) is a negotiation-dependent mess
- * that no CA has honoured in decades, and Latin-1 is the universal de-facto reading.
+ * Decode a primitive universal ASN.1 string, enforcing each type's alphabet.
  * @param {Uint8Array} bytes
  * @param {Tlv} tlv
  * @param {string} [what]
  * @returns {string}
  */
 export function readString(bytes, tlv, what = 'string') {
+  if (tlv.cls !== CLS.UNIVERSAL || tlv.constructed) {
+    throw parseError(
+      tlv.start,
+      `expected primitive universal string for ${what}, got ${tagName(tlv.cls, tlv.tag)} ` +
+        `(${tlv.constructed ? 'constructed' : 'primitive'})`,
+    );
+  }
   const c = content(bytes, tlv);
   const at = (i) => tlv.contentStart + i;
   switch (tlv.tag) {
@@ -468,6 +531,9 @@ export function readString(bytes, tlv, what = 'string') {
       for (let i = 0; i < c.byteLength; i++) {
         const b = c[i];
         if (b > 0x7f) throw parseError(at(i), `non-ASCII byte 0x${b.toString(16)} in ${what}`);
+        if (tlv.tag === TAG.VISIBLE_STRING && (b < 0x20 || b > 0x7e)) {
+          throw parseError(at(i), `byte 0x${b.toString(16)} outside VisibleString alphabet in ${what}`);
+        }
         if (tlv.tag === TAG.NUMERIC_STRING && !(isDigit(b) || b === 0x20)) {
           throw parseError(at(i), `byte 0x${b.toString(16)} outside NumericString alphabet in ${what}`);
         }
@@ -477,7 +543,7 @@ export function readString(bytes, tlv, what = 'string') {
     }
     case TAG.TELETEX_STRING: {
       let s = '';
-      for (const b of c) s += String.fromCharCode(b);
+      for (let i = 0; i < c.byteLength; i++) s += String.fromCharCode(c[i]);
       return s;
     }
     case TAG.BMP_STRING: {
@@ -485,8 +551,6 @@ export function readString(bytes, tlv, what = 'string') {
       let s = '';
       for (let i = 0; i < c.byteLength; i += 2) {
         const unit = (c[i] << 8) | c[i + 1];
-        // BMPString is UCS-2: surrogate code units have no meaning and are rejected rather than
-        // passed through where they could re-pair into unexpected characters downstream.
         if (unit >= 0xd800 && unit <= 0xdfff) {
           throw parseError(at(i), `surrogate code unit in BMPString ${what}`);
         }
@@ -500,30 +564,16 @@ export function readString(bytes, tlv, what = 'string') {
 }
 
 /**
- * ECDSA-Sig-Value (SEQUENCE of two INTEGERs) to the fixed-width r||s form WebCrypto verifies.
- *
- * This lives here, once, because both users of it are checking signatures: the certificate path
- * builder and the TLS CertificateVerify. TLS transmits ECDSA signatures in DER while WebCrypto
- * accepts only the P1363 concatenation, and a round-trip test that signs and verifies with
- * WebCrypto agrees with itself while failing against every real server — so this conversion is
- * exactly the sort of thing that must have one implementation and not two.
- *
- * Any malformation is an invalid signature; there is no "close enough" for signature bytes.
- *
+ * Convert DER ECDSA-Sig-Value (`SEQUENCE { r, s }`) to fixed-width `r||s` for WebCrypto.
  * @param {Uint8Array} sig DER ECDSA-Sig-Value
  * @param {number} orderLen byte width of the curve order (32 / 48 / 66)
- * @param {(why: string) => Error} onInvalid builds the caller's own error type
- * @returns {Uint8Array} r||s, each half left-padded to orderLen
+ * @param {(why: string) => Error} onInvalid error factory for the calling layer
+ * @returns {Uint8Array}
  */
 export function ecdsaDerToRaw(sig, orderLen, onInvalid) {
-  // Every failure below, DER-level or structural, is reported through the caller's error factory.
-  // Letting a CERT_PARSE escape from here would put a certificate-shaped error in front of a
-  // caller checking a TLS handshake signature — the wrong taxonomy for the wrong layer.
   let kids;
   try {
-    const seq = readAll(sig, 'ECDSA-Sig-Value');
-    expectTlv(seq, { tag: TAG.SEQUENCE, constructed: true }, 'ECDSA-Sig-Value');
-    kids = children(sig, seq, 'ECDSA-Sig-Value');
+    kids = children(sig, readAllSequence(sig, 'ECDSA-Sig-Value'), 'ECDSA-Sig-Value');
   } catch (e) {
     throw onInvalid(e?.message ?? String(e));
   }
@@ -541,7 +591,6 @@ export function ecdsaDerToRaw(sig, orderLen, onInvalid) {
   for (const [i, part] of [r, s].entries()) {
     const label = i === 0 ? 'r' : 's';
     if (part.negative) throw onInvalid(`${label} is negative`);
-    // readInteger guarantees minimal form, so at most one leading zero (the sign byte) remains.
     let b = part.bytes;
     if (b.length > 1 && b[0] === 0x00) b = b.subarray(1);
     if (b.length > orderLen) throw onInvalid(`${label} is wider than the curve order`);

@@ -1,15 +1,15 @@
 /**
  * @param {Uint8Array[]} parts
- * @param {number} [total] byte total, when the caller already counted; computed otherwise
+ * @param {number} [total]
  * @returns {Uint8Array}
  */
 export function concat(parts: Uint8Array[], total?: number): Uint8Array;
 /**
- * Boyer-Moore is not worth it for 1-4 byte needles over small buffers.
+ * Find `needle` in `haystack` starting at `from`, delegating first-byte search to native memchr.
  * @param {Uint8Array} haystack
  * @param {Uint8Array} needle
  * @param {number} [from]
- * @returns {number} index of the first occurrence at or after `from`, or -1
+ * @returns {number}
  */
 export function indexOf(haystack: Uint8Array, needle: Uint8Array, from?: number): number;
 /**
@@ -19,11 +19,7 @@ export function indexOf(haystack: Uint8Array, needle: Uint8Array, from?: number)
  */
 export function equal(a: Uint8Array, b: Uint8Array): boolean;
 /**
- * Comparison whose running time does not depend on where the first difference is.
- * JS cannot truly guarantee constant time (JIT tiering, GC), which is precisely why this package
- * refuses MAC-then-encrypt cipher suites. It is used only where a timing leak would be a
- * nice-to-have for an attacker rather than a decryption oracle: certificate pins and Finished
- * verification, where the compared value is already authenticated or public.
+ * Constant-time comparison (prefers runtime native timingSafeEqual when available).
  * @param {Uint8Array} a
  * @param {Uint8Array} b
  * @returns {boolean}
@@ -40,16 +36,36 @@ export function toHex(bytes: Uint8Array): string;
  */
 export function fromHex(hex: string): Uint8Array;
 /**
- * Latin-1 decode: HTTP header field values are opaque octets, not UTF-8.
+ * Decode standard base64 into bytes.
+ * @param {string} b64
+ * @returns {Uint8Array}
+ */
+export function fromBase64(b64: string): Uint8Array;
+/**
+ * Exact 1:1 octet-to-codepoint decode (unlike TextDecoder('latin1'), never remaps 0x80..0x9F).
  * @param {Uint8Array} bytes
  * @returns {string}
  */
 export function latin1(bytes: Uint8Array): string;
 /**
- * Big-endian integer writers, the byte order of every protocol in this package.
- * @param {number} n
- * @returns {Uint8Array}
+ * Create an externally resolvable promise.
+ * @template [T=void]
+ * @returns {{ promise: Promise<T>, resolve: (value: T) => void, reject: (reason?: unknown) => void }}
  */
+export function deferred<T = void>(): {
+    promise: Promise<T>;
+    resolve: (value: T) => void;
+    reject: (reason?: unknown) => void;
+};
+/**
+ * Close a resource quietly, swallowing errors on teardown paths.
+ * @param {{ close?: () => unknown } | null | undefined} target
+ * @returns {Promise<void>}
+ */
+export function quietClose(target: {
+    close?: () => unknown;
+} | null | undefined): Promise<void>;
+/** @param {number} n @returns {Uint8Array} */
 export function u8(n: number): Uint8Array;
 /** @param {number} n @returns {Uint8Array} */
 export function u16(n: number): Uint8Array;
@@ -67,70 +83,72 @@ export class UnexpectedEofError extends TunnelFetchError {
     constructor(wanted: number, got: number, what: string);
 }
 /**
- * Buffered reader over a ReadableStream<Uint8Array>.
- *
- * Returned slices may alias the stream's own chunks (or, on the BYOB path, buffers this class
- * allocated and will never touch again); they are never written to by this class and must not
- * be retained beyond the caller's immediate use if memory matters.
- *
- * When the source is a byte stream — on the target runtime, a socket's readable is one — the
- * reader pulls with BYOB reads instead of taking the source's own chunking. This is measured, not
- * stylistic: the runtime delivers socket data in chunks of at most 4096 bytes, ~1200 of them for a
- * 4 MB body, and every chunk is a runtime/JS boundary crossing; a BYOB read collects several of
- * them into one.
- *
- * How MANY it collects is the transport's decision, not the view's. A BYOB read resolves the
- * instant any byte is available and never waits to fill, so the view is a ceiling that is normally
- * not reached: measured over a 4 MB body, 37 KB average fill on a direct socket and 8 KB through a
- * proxy, whatever the view size. Sizing the view far above that buys nothing and costs the
- * allocation — see BYOB_PULL_BYTES. Sources that are not byte streams (every in-process
- * ReadableStream in this package and its tests) take the default-reader path unchanged.
+ * @typedef {{ pull: () => Promise<Uint8Array | null>, cancel?: (reason?: unknown) => Promise<void> | void }} PullByteSource
+ */
+/**
+ * Buffered reader over a ReadableStream<Uint8Array> or a direct async pull source.
+ * Pulls with BYOB reads when the underlying source is a byte stream, falling back to default reads.
  */
 export class ByteReader {
     /**
-     * @param {ReadableStream<Uint8Array>} readable
-     * @param {number} [pullBytes] size of each BYOB view pulled from the source. Tunable because the
-     *   right value depends on how much the transport hands over per read, and that differs by a
-     *   factor of four between a direct socket and a proxied one — see BYOB_PULL_BYTES for the sweep.
-     *   Ignored on sources that are not byte streams, which take the default-reader path.
+     * @param {ReadableStream<Uint8Array> | PullByteSource} readable
+     * @param {number} [pullBytes]
      */
-    constructor(readable: ReadableStream<Uint8Array>, pullBytes?: number);
-    _pullBytes: number;
-    /** @type {ReadableStreamBYOBReader | null} */
-    _byob: ReadableStreamBYOBReader | null;
-    _reader: ReadableStreamBYOBReader | ReadableStreamDefaultReader<Uint8Array<ArrayBufferLike>> | null;
-    /** @type {Uint8Array[]} */
-    _chunks: Uint8Array[];
-    _head: number;
-    _len: number;
-    _eof: boolean;
-    _done: boolean;
+    constructor(readable: ReadableStream<Uint8Array> | PullByteSource, pullBytes?: number);
+    /** @private */
+    private _pullBytes;
+    /** @private @type {ReadableStreamBYOBReader | null} */
+    private _byob;
+    /** @private @type {(() => Promise<Uint8Array | null>) | null} */
+    private _pullFn;
+    /** @private @type {((reason?: unknown) => Promise<void> | void) | null} */
+    private _cancelFn;
+    /** @private @type {ReadableStreamDefaultReader<Uint8Array> | ReadableStreamBYOBReader | null} */
+    private _reader;
+    /** @private @type {Uint8Array[]} */
+    private _chunks;
+    /** @private */
+    private _qHead;
+    /** @private */
+    private _head;
+    /** @private */
+    private _len;
+    /** @private */
+    private _eof;
+    /** @private */
+    private _done;
     get buffered(): number;
     get atEof(): boolean;
     /**
-     * Push bytes back to the front. Used when a layer over-reads (e.g. proxy replies with data).
+     * Push bytes back to the front. Used when a layer over-reads.
      * @param {Uint8Array} bytes
      */
     unshift(bytes: Uint8Array): void;
+    /** @private */
+    private _advanceChunk;
     /**
-     * Pull one more chunk from the source. Returns false at EOF.
-     * The BYOB view is freshly allocated per read and never reused: _take hands out subarrays of
-     * buffered chunks, so recycling a view would rewrite bytes a parser already holds.
-     * @returns {Promise<boolean>} annotated because the tail-recursive skip of empty chunks
-     *   defeats return-type inference
+     * Pull one non-empty chunk from the source. Returns false at EOF.
+     * @private
+     * @returns {Promise<boolean>}
      */
-    _pull(): Promise<boolean>;
+    private _pull;
+    /**
+     * Synchronously take `n` bytes if already buffered, else null (avoids async/Promise hops).
+     * @param {number} n
+     * @returns {Uint8Array | null}
+     */
+    tryTake(n: number): Uint8Array | null;
     /**
      * Take exactly n bytes from the buffer. Caller guarantees _len >= n.
+     * @private
      * @param {number} n
      * @returns {Uint8Array}
      */
-    _take(n: number): Uint8Array;
+    private _take;
     /**
-     * Read exactly n bytes, or throw. This is the workhorse for length-prefixed formats
-     * (TLS records, chunked bodies, SOCKS5 replies).
+     * Read exactly n bytes, or throw UnexpectedEofError.
      * @param {number} n
-     * @param {string} [what] described in the error if the stream ends early
+     * @param {string} [what]
      * @returns {Promise<Uint8Array>}
      */
     readExactly(n: number, what?: string): Promise<Uint8Array>;
@@ -142,14 +160,22 @@ export class ByteReader {
     readSome(n?: number): Promise<Uint8Array | null>;
     /**
      * Read until `needle` is found, returning everything up to and including it.
-     * Used for CRLF-delimited HTTP structures. Fails closed past `maxBytes` so a peer cannot
-     * make us buffer without bound.
+     * Scans in-place without compacting the remaining buffered tail.
      * @param {Uint8Array} needle
      * @param {number} maxBytes
      * @param {string} [what]
      * @returns {Promise<Uint8Array>}
      */
     readUntil(needle: Uint8Array, maxBytes: number, what?: string): Promise<Uint8Array>;
+    /**
+     * Locate a multi-byte needle starting at logical offset `fromLogical` across queued chunks
+     * without compacting the queue.
+     * @private
+     * @param {Uint8Array} needle
+     * @param {number} fromLogical
+     * @returns {number}
+     */
+    private _findMulti;
     /**
      * Drain everything remaining, up to maxBytes.
      * @param {number} [maxBytes]
@@ -164,8 +190,10 @@ export class ByteReader {
 export class ByteWriter {
     /** @param {WritableStream<Uint8Array>} writable */
     constructor(writable: WritableStream<Uint8Array>);
-    _writer: WritableStreamDefaultWriter<Uint8Array<ArrayBufferLike>>;
-    _done: boolean;
+    /** @private */
+    private _writer;
+    /** @private */
+    private _done;
     /**
      * @param {Uint8Array} bytes
      * @returns {Promise<void>}
@@ -184,11 +212,14 @@ export class ByteWriter {
 }
 /** @type {(s: string) => Uint8Array} */
 export const utf8: (s: string) => Uint8Array;
-/** Big-endian integer readers over a byte view at offset `o`. */
 /** @type {(b: Uint8Array, o?: number) => number} */
 export const readU16: (b: Uint8Array, o?: number) => number;
 /** @type {(b: Uint8Array, o?: number) => number} */
 export const readU24: (b: Uint8Array, o?: number) => number;
 /** @type {(b: Uint8Array, o?: number) => number} */
 export const readU32: (b: Uint8Array, o?: number) => number;
+export type PullByteSource = {
+    pull: () => Promise<Uint8Array | null>;
+    cancel?: (reason?: unknown) => Promise<void> | void;
+};
 import { TunnelFetchError } from '../errors.js';

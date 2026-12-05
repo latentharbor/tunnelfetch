@@ -6,16 +6,13 @@
  * @property {AbortSignal} [signal]
  */
 /**
- * Establish a SOCKS5 tunnel. Resolves with the tunnel duplex; every refusal (no acceptable
- * auth method, rejected credentials, non-zero reply code, unframeable reply) throws a
- * ProxyError naming the exact wire value the proxy sent.
- *
+ * Establish a SOCKS5 tunnel to `target` through `proxy`.
  * @param {Socks5Options} args
  * @returns {Promise<import('./http-connect.js').ProxyTunnel>}
  */
 export function openSocks5({ proxy, target, connect, signal }: Socks5Options): Promise<import("./http-connect.js").ProxyTunnel>;
 /**
- * Encode DST.ADDR + DST.PORT. Prefers the domain form so the proxy resolves.
+ * Encode DST.ADDR + DST.PORT, preferring ATYP 0x03 (domain) for non-IP hostnames.
  * @param {{ hostname: string, port: number }} target
  * @returns {Uint8Array}
  */
@@ -24,10 +21,10 @@ export function encodeAddress(target: {
     port: number;
 }): Uint8Array;
 /**
- * Minimal IPv6 text parser: `::` compression and a trailing embedded IPv4 are both real.
- * Throws ConfigError on anything that does not expand to exactly 8 groups.
+ * Parse an IPv6 literal (with optional brackets, zone id, `::` compression, or embedded IPv4)
+ * into 16 network-order bytes.
  * @param {string} text
- * @returns {Uint8Array} the 16 address bytes
+ * @returns {Uint8Array}
  */
 export function parseIpv6(text: string): Uint8Array;
 export type Socks5Options = {

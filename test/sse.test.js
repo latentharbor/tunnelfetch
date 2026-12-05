@@ -91,17 +91,15 @@ test('events reach the caller one at a time, before the next is written', async 
 
     // The proof: nothing is written for event 2 until event 1 has been read out the far end. A
     // stack that buffered the body would deadlock here rather than fail an assertion.
-    await origin.emit('data: one\n\n');
-    assert.equal(await readEvent(reader, decoder, pending), 'data: one');
-
-    await origin.emit('data: two\n\n');
-    assert.equal(await readEvent(reader, decoder, pending), 'data: two');
-
-    await origin.emit(': heartbeat\n\n');
-    assert.equal(await readEvent(reader, decoder, pending), ': heartbeat');
-
-    await origin.emit('event: done\ndata: 3\n\n');
-    assert.equal(await readEvent(reader, decoder, pending), 'event: done\ndata: 3');
+    const next = async (event) => {
+      const reading = readEvent(reader, decoder, pending);
+      await origin.emit(event);
+      return reading;
+    };
+    assert.equal(await next('data: one\n\n'), 'data: one');
+    assert.equal(await next('data: two\n\n'), 'data: two');
+    assert.equal(await next(': heartbeat\n\n'), ': heartbeat');
+    assert.equal(await next('event: done\ndata: 3\n\n'), 'event: done\ndata: 3');
 
     await reader.cancel();
   } finally {
@@ -118,9 +116,10 @@ test('a multi-line event split across two chunks is reassembled without waiting 
     const decoder = new TextDecoder();
     const pending = { buf: '' };
 
+    const reading = readEvent(reader, decoder, pending);
     await origin.emit('data: firs');
     await origin.emit('t half\n\n');
-    assert.equal(await readEvent(reader, decoder, pending), 'data: first half');
+    assert.equal(await reading, 'data: first half');
 
     await reader.cancel();
   } finally {
@@ -136,8 +135,9 @@ test('a stream abandoned midway is never pooled', async () => {
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     const pending = { buf: '' };
+    const reading = readEvent(reader, decoder, pending);
     await origin.emit('data: one\n\n');
-    await readEvent(reader, decoder, pending);
+    await reading;
 
     // The terminal chunk never arrives, so the connection's position is unknown.
     await reader.cancel(new Error('caller stopped listening'));
@@ -168,9 +168,10 @@ test('the idle deadline measures the gap between events, not the total duration'
 
     // Four gaps of 150ms: 600ms of wall time, more than twice the idle budget, all legitimate.
     for (const n of [1, 2, 3, 4]) {
+      const reading = readEvent(reader, decoder, pending);
       await new Promise((r) => setTimeout(r, 150));
       await origin.emit(`data: ${n}\n\n`);
-      assert.equal(await readEvent(reader, decoder, pending), `data: ${n}`);
+      assert.equal(await reading, `data: ${n}`);
     }
 
     // Now genuinely stall.
@@ -198,8 +199,9 @@ test('a total deadline still bounds a stream that never ends', async () => {
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     const pending = { buf: '' };
+    const reading = readEvent(reader, decoder, pending);
     await origin.emit('data: one\n\n');
-    await readEvent(reader, decoder, pending);
+    await reading;
 
     const err = await reader.read().then(
       () => null,

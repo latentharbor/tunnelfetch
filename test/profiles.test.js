@@ -85,3 +85,31 @@ test('a malformed profile is rejected rather than partly applied', () => {
   // No profile at all is not an error; it is the default.
   assert.deepEqual(applyProfile({ a: 1 }), { a: 1 });
 });
+
+test('built-in profile alpn arrays are frozen', () => {
+  assert.ok(Object.isFrozen(profiles.curl.tls.alpn));
+  assert.ok(Object.isFrozen(profiles.chrome.tls.alpn));
+});
+
+test('applyProfile fails closed on unknown requires prefixes and explicit null overrides', async () => {
+  assert.throws(
+    () => applyProfile({ profile: { name: 'custom', requires: ['mystery:foo'] } }),
+    (e) => e.code === 'CONFIG_INVALID' && e.message.includes('mystery:foo'),
+  );
+  const { chrome } = await import('../src/profile/chrome.js');
+  assert.throws(
+    () => applyProfile({ profile: chrome, ciphers: { chacha20: null } }),
+    (e) => e.code === 'CONFIG_INVALID' && e.message.includes('cipher:chacha20'),
+  );
+});
+
+test('applyProfile strips h2 from profile tls.alpn when http2 is false unless tls.alpn is explicit', () => {
+  const h1 = applyProfile({ profile: profiles.curl, http2: false });
+  assert.deepEqual(h1.tls.alpn, ['http/1.1']);
+  const explicit = applyProfile({
+    profile: profiles.curl,
+    http2: false,
+    tls: { alpn: ['h2', 'http/1.1'] },
+  });
+  assert.deepEqual(explicit.tls.alpn, ['h2', 'http/1.1']);
+});

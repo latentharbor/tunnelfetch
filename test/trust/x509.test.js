@@ -3,15 +3,15 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { X509Certificate } from 'node:crypto';
+import { X509Certificate, generateKeyPairSync } from 'node:crypto';
 import { rejectsWithCode } from '../_harness.js';
 import { codes } from '../../src/errors.js';
 import { equal } from '../../src/util/bytes.js';
 import {
-  parseCertificate, resolveSignatureScheme, decodePem, OID,
+  parseCertificate, parseSubjectPublicKeyInfo, resolveSignatureScheme, decodePem, OID,
 } from '../../src/trust/x509.js';
 import {
-  caFixture, makeCert, toPem, ip4, seq, oid, nul, int, ctx, pssParams,
+  caFixture, makeCert, toPem, ip4, seq, oid, nul, int, ctx, bitstr, tlv, pssParams,
 } from './_certs.js';
 
 const fx = caFixture({
@@ -223,4 +223,70 @@ test('decodePem extracts every block and round-trips DER', async () => {
   assert.ok(equal(ders[0], fx.root.der));
   assert.ok(equal(ders[1], fx.intermediate.der));
   await rejectsWithCode(async () => decodePem('no certs here'), codes.CERT_PARSE, /no CERTIFICATE blocks/);
+});
+
+test('RSA public keys enforce 2048..8192 bit modulus and odd exponent >= 3', async () => {
+  // 1024-bit RSA key must be rejected both in SPKI and full certificates.
+  const weakKeys = generateKeyPairSync('rsa', { modulusLength: 1024 });
+  const weakSpki = new Uint8Array(weakKeys.publicKey.export({ type: 'spki', format: 'der' }));
+  await rejectsWithCode(async () => parseSubjectPublicKeyInfo(weakSpki), codes.CERT_CONSTRAINT, /1024 bits/);
+  const weakCert = makeCert({ subject: { CN: 'weak-rsa.test' }, keyType: 'rsa', keys: weakKeys });
+  await rejectsWithCode(async () => parseCertificate(weakCert.der), codes.CERT_CONSTRAINT, /1024 bits/);
+
+  // Synthetic 8200-bit (> 8192) RSA SPKI must be rejected.
+  const bigMod = new Uint8Array(1026);
+  bigMod[0] = 0x00;
+  bigMod[1] = 0x80; // 1025 * 8 = 8200 bits
+  const rsaAlg = seq(oid(OID.rsaEncryption), nul());
+  const hugeSpki = seq(rsaAlg, bitstr(seq(int(bigMod), int(65537))));
+  await rejectsWithCode(async () => parseSubjectPublicKeyInfo(hugeSpki), codes.CERT_CONSTRAINT, /8200 bits/);
+
+  // Synthetic 2048-bit RSA SPKI with even exponent (2) or exponent 1 must be rejected.
+  const okMod = new Uint8Array(257);
+  okMod[0] = 0x00;
+  okMod[1] = 0x80; // 2048 bits
+  const evenExp = seq(rsaAlg, bitstr(seq(int(okMod), int(2))));
+  await rejectsWithCode(async () => parseSubjectPublicKeyInfo(evenExp), codes.CERT_PARSE, /odd integer >= 3/);
+  const oneExp = seq(rsaAlg, bitstr(seq(int(okMod), int(1))));
+  await rejectsWithCode(async () => parseSubjectPublicKeyInfo(oneExp), codes.CERT_PARSE, /odd integer >= 3/);
+});
+
+test('DER strictness: signatureValue unusedBits and GeneralName constructedness', async () => {
+  const cert = parseCertificate(fx.leaf.der);
+  const sigCopy = cert.signature.slice();
+  sigCopy[sigCopy.length - 1] &= 0xfe; // zero padding bit so readBitString accepts unusedBits=1
+  const badSigCert = seq(cert.tbsBytes, cert.signatureAlgorithm.bytes, bitstr(sigCopy, 1));
+  await rejectsWithCode(async () => parseCertificate(badSigCert), codes.CERT_PARSE, /unused bits/);
+
+  // Constructed [2] dNSName in SAN must be rejected.
+  const badDnsSan = makeCert({
+    subject: { CN: 'bad-san.test' },
+    san: null,
+    extraExtensions: [{ oid: OID.subjectAltName, critical: false, value: seq(tlv(0xa2, [0x61])) }],
+  });
+  await rejectsWithCode(async () => parseCertificate(badDnsSan.der), codes.CERT_PARSE, /primitive/);
+
+  // Primitive [4] directoryName in SAN must be rejected.
+  const badDirSan = makeCert({
+    subject: { CN: 'bad-dir.test' },
+    san: null,
+    extraExtensions: [{ oid: OID.subjectAltName, critical: false, value: seq(tlv(0x84, [0x30, 0x00])) }],
+  });
+  await rejectsWithCode(async () => parseCertificate(badDirSan.der), codes.CERT_PARSE, /constructed/);
+});
+
+test('RFC 7633 TLS Feature extension parses and is recognized even when critical', async () => {
+  const withMustStaple = makeCert({
+    subject: { CN: 'staple.test' },
+    extraExtensions: [{ oid: OID.tlsFeature, critical: true, value: seq(int(5)) }],
+  });
+  const cert = parseCertificate(withMustStaple.der);
+  assert.deepEqual([...cert.tlsFeatures], [5]);
+  assert.deepEqual([...cert.unknownCriticalExtensions], []);
+
+  const emptyTlsFeature = makeCert({
+    subject: { CN: 'empty-tf.test' },
+    extraExtensions: [{ oid: OID.tlsFeature, critical: false, value: seq() }],
+  });
+  await rejectsWithCode(async () => parseCertificate(emptyTlsFeature.der), codes.CERT_PARSE, /empty TLSFeature/);
 });

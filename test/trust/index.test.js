@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 import { rejectsWithCode } from '../_harness.js';
 import { codes } from '../../src/errors.js';
 import { verifyChain } from '../../src/trust/index.js';
-import { caFixture, makeCert, toPem, flipSignatureByte } from './_certs.js';
+import { caFixture, makeCert, makeOcspResponse, toPem, flipSignatureByte, seq, int } from './_certs.js';
 
 const fx = caFixture();
 const HOST = 'server.test';
@@ -221,4 +221,51 @@ test("mode 'none' resolves with a leaf carrying the SPKI its callers dereference
   });
   assert.ok(got, 'must resolve with a certificate');
   assert.ok(got.spki?.spkiDer instanceof Uint8Array, 'the leaf must carry its SPKI');
+});
+
+test("mode 'none' + pins checks ONLY the leaf, blocking unverified-chain MITM pin bypass", async () => {
+  const attacker = makeCert({ subject: { CN: HOST }, san: { dns: [HOST] } });
+  // Attacker presents their own leaf followed by the pinned victim leaf / intermediate / root.
+  await rejectsWithCode(
+    async () => verifyChain({
+      chain: [attacker.der, fx.leaf.der],
+      hostname: HOST,
+      trust: { mode: 'none', insecureAcceptAnyCertificate: true, pins: [pinOf(fx.leaf)] },
+    }),
+    codes.CERT_PIN_MISMATCH);
+  await rejectsWithCode(
+    async () => verifyChain({
+      chain: [attacker.der, fx.intermediate.der, fx.root.der],
+      hostname: HOST,
+      trust: { mode: 'none', insecureAcceptAnyCertificate: true, pins: [pinOf(fx.root)] },
+    }),
+    codes.CERT_PIN_MISMATCH);
+});
+
+test('RFC 7633 OCSP Must-Staple requires a staple even under default revocation policy', async () => {
+  const now = Date.now();
+  const mustStapleFx = caFixture({
+    leaf: {
+      extraExtensions: [{ oid: '1.3.6.1.5.5.7.1.24', critical: false, value: seq(int(5)) }],
+    },
+  });
+  const msChain = [mustStapleFx.leaf.der, mustStapleFx.intermediate.der];
+  const msTrust = { mode: 'anchors', anchors: [mustStapleFx.root.der] };
+
+  // Missing staple under default revocation ('staple') -> OCSP_REQUIRED.
+  await rejectsWithCode(
+    async () => verifyChain({ chain: msChain, hostname: HOST, trust: msTrust, now }),
+    codes.OCSP_REQUIRED, /Must-Staple/);
+
+  // Valid staple satisfies Must-Staple.
+  const good = makeOcspResponse({
+    issuer: mustStapleFx.intermediate,
+    subject: mustStapleFx.leaf,
+    thisUpdate: now - 3600 * 1000,
+    nextUpdate: now + 24 * 3600 * 1000,
+  }).der;
+  const leaf = await verifyChain({
+    chain: msChain, hostname: HOST, trust: msTrust, now, ocspResponse: good,
+  });
+  assert.deepEqual([...leaf.tlsFeatures], [5]);
 });

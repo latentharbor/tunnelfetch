@@ -342,3 +342,41 @@ test('307 with a byte-array body replays it', () => {
 test('nextRequest on a non-redirect status is a caller error', async () => {
   await rejectsWithCode(() => nextRequest(req(), res(200, '/x')), 'CONFIG_INVALID');
 });
+
+test('OrderedHeaders order and original casing are preserved across redirect hops', async () => {
+  const { OrderedHeaders } = await import('../../src/client/header-order.js');
+  const headers = new OrderedHeaders([
+    ['X-Zebra', '1'],
+    ['Authorization', 'Bearer tok'],
+    ['X-Alpha', '2'],
+  ]);
+  const next = nextRequest(
+    req({ url: 'https://origin.example/a', headers }),
+    res(302, 'https://other.example/b'),
+  );
+  assert.ok(next.headers instanceof OrderedHeaders);
+  assert.deepEqual(next.headers.entries(), [
+    ['X-Zebra', '1'],
+    ['X-Alpha', '2'],
+  ]);
+});
+
+test('Referer is stripped on HTTPS -> HTTP downgrade and preserved otherwise', () => {
+  const downgrade = nextRequest(
+    req({ url: 'https://origin.example/secret', headers: { referer: 'https://origin.example/prev' } }),
+    res(302, 'http://origin.example/plain'),
+  );
+  assert.equal(downgrade.headers.has('referer'), false, 'HTTPS -> HTTP downgrade must strip Referer');
+
+  const sameScheme = nextRequest(
+    req({ url: 'https://origin.example/a', headers: { referer: 'https://origin.example/prev' } }),
+    res(302, 'https://other.example/b'),
+  );
+  assert.equal(sameScheme.headers.get('referer'), 'https://origin.example/prev');
+
+  const upgrade = nextRequest(
+    req({ url: 'http://origin.example/a', headers: { referer: 'http://origin.example/prev' } }),
+    res(302, 'https://origin.example/b'),
+  );
+  assert.equal(upgrade.headers.get('referer'), 'http://origin.example/prev');
+});

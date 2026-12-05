@@ -8,7 +8,7 @@ import { codes } from '../../src/errors.js';
 import { equal } from '../../src/util/bytes.js';
 import { validatePath, anchorFromCertificate } from '../../src/trust/path.js';
 import { parseCertificate } from '../../src/trust/x509.js';
-import { caFixture, makeCert, flipSignatureByte, ip4, nul } from './_certs.js';
+import { caFixture, makeCert, makeKeys, flipSignatureByte, ip4, nul } from './_certs.js';
 
 const anchorOf = (bundle) => anchorFromCertificate(parseCertificate(bundle.der));
 const HOST = 'server.test';
@@ -311,4 +311,154 @@ test('mixed-algorithm chain: RSA root signing an EC leaf', async () => {
   const leaf = makeCert({ subject: { CN: HOST }, issuer: root, keyType: 'ec-p256', san: { dns: [HOST] } });
   const { leaf: parsed } = await validatePath({ chain: [leaf.der], anchors: [anchorOf(root)], hostname: HOST });
   assert.equal(parsed.spki.curveOid, '1.2.840.10045.3.1.7');
+});
+
+test('excludedSubtrees rejects a wildcard SAN that overlaps an excluded subdomain', async () => {
+  const ncWild = caFixture({
+    intermediate: { nameConstraints: { excluded: [{ dns: 'bank.example.test' }], critical: true } },
+    leaf: { san: { dns: ['*.example.test'] } },
+  });
+  await rejectsWithCode(
+    async () => validatePath({
+      chain: [ncWild.leaf.der, ncWild.intermediate.der],
+      anchors: [anchorOf(ncWild.root)],
+      hostname: 'www.example.test',
+    }),
+    codes.CERT_CONSTRAINT, /excluded/);
+
+  // Non-wildcard sibling outside the excluded subdomain still passes.
+  const ncSafe = caFixture({
+    intermediate: { nameConstraints: { excluded: [{ dns: 'bank.example.test' }], critical: true } },
+    leaf: { san: { dns: ['www.example.test'] } },
+  });
+  await validatePath({
+    chain: [ncSafe.leaf.der, ncSafe.intermediate.der],
+    anchors: [anchorOf(ncSafe.root)],
+    hostname: 'www.example.test',
+  });
+});
+
+test('DoS caps: chain length > 16 and verification ops > 24 are rejected', async () => {
+  const root = makeCert({ subject: { CN: 'Cap Root' }, ca: true });
+  const leaf = makeCert({ subject: { CN: HOST }, issuer: root, san: { dns: [HOST] } });
+  const padding = Array.from({ length: 16 }, () => makeCert({ subject: { CN: 'Pad' }, ca: true }).der);
+  await rejectsWithCode(
+    async () => validatePath({
+      chain: [leaf.der, ...padding],
+      anchors: [anchorOf(root)],
+      hostname: HOST,
+    }),
+    codes.CERT_CONSTRAINT, /exceeds maximum 16/);
+
+  // Adversarial chain of 10 self-looping/cross-signed intermediates that all share two alternating
+  // DNs and valid signatures among themselves, exhausting the 24-verify cap without reaching a root.
+  const dnA = { CN: 'Loop CA A' };
+  const dnB = { CN: 'Loop CA B' };
+  const keysA = makeKeys('ec-p256');
+  const keysB = makeKeys('ec-p256');
+  const stubA = makeCert({ subject: dnA, keys: keysA, ca: true, ski: false });
+  const stubB = makeCert({ subject: dnB, keys: keysB, ca: true, ski: false });
+  const leafLoop = makeCert({ subject: { CN: HOST }, issuer: stubA, san: { dns: [HOST] }, aki: false });
+  // 5 distinct certs for A (signed by B) and 5 for B (signed by A) -> 5*5 = 25 valid edges before dead end
+  const aCerts = Array.from({ length: 6 }, (_, i) =>
+    makeCert({ subject: dnA, issuer: stubB, keys: keysA, serial: 5000 + i, ca: true, ski: false, aki: false }).der);
+  const bCerts = Array.from({ length: 6 }, (_, i) =>
+    makeCert({ subject: dnB, issuer: stubA, keys: keysB, serial: 6000 + i, ca: true, ski: false, aki: false }).der);
+  await rejectsWithCode(
+    async () => validatePath({
+      chain: [leafLoop.der, ...aCerts, ...bCerts],
+      anchors: [anchorOf(root)],
+      hostname: HOST,
+    }),
+    codes.CERT_CONSTRAINT, /maximum 24 signature verifications/);
+});
+
+test('DFS backtracking recovers from dead-end/untrusted cross-signed intermediate', async () => {
+  const oldRoot = makeCert({ subject: { CN: 'Old Untrusted Root' }, ca: true });
+  const newRoot = makeCert({ subject: { CN: 'New Trusted Root' }, ca: true });
+  const interKeys = makeKeys('ec-p256');
+  const interName = { CN: 'Cross-Signed Intermediate' };
+  // Both intermediates share DN & key; candidate 0 chains to untrusted oldRoot, candidate 1 to trusted newRoot.
+  const intOld = makeCert({ subject: interName, issuer: oldRoot, keys: interKeys, ca: true });
+  const intNew = makeCert({ subject: interName, issuer: newRoot, keys: interKeys, ca: true });
+  const leaf = makeCert({ subject: { CN: HOST }, issuer: intOld, san: { dns: [HOST] } });
+
+  const { path, anchor } = await validatePath({
+    chain: [leaf.der, intOld.der, oldRoot.der, intNew.der],
+    anchors: [anchorOf(newRoot)],
+    hostname: HOST,
+  });
+  assert.equal(path.length, 2);
+  assert.ok(equal(anchor.spkiDer, newRoot.spkiDer));
+});
+
+test('DFS backtracking recovers from an expired cross-signed intermediate when a valid path exists', async () => {
+  const now = Date.now();
+  const rootA = makeCert({ subject: { CN: 'Root A' }, ca: true });
+  const rootB = makeCert({ subject: { CN: 'Root B' }, ca: true });
+  const interKeys = makeKeys('ec-p256');
+  const interName = { CN: 'Rolled Intermediate' };
+  const intExpired = makeCert({
+    subject: interName, issuer: rootA, keys: interKeys, ca: true,
+    notBefore: now - 30 * DAY, notAfter: now - DAY,
+  });
+  const intFresh = makeCert({
+    subject: interName, issuer: rootB, keys: interKeys, ca: true,
+    notBefore: now - DAY, notAfter: now + 30 * DAY,
+  });
+  const leaf = makeCert({ subject: { CN: HOST }, issuer: intExpired, san: { dns: [HOST] } });
+
+  const { anchor } = await validatePath({
+    chain: [leaf.der, intExpired.der, intFresh.der],
+    anchors: [anchorOf(rootA), anchorOf(rootB)],
+    hostname: HOST,
+    now,
+  });
+  assert.ok(equal(anchor.spkiDer, rootB.spkiDer));
+});
+
+test('validatePath memoizes verified edges and never verifies the same signature twice', async () => {
+  const origVerify = crypto.subtle.verify.bind(crypto.subtle);
+  let verifyCalls = 0;
+  crypto.subtle.verify = async (...args) => {
+    verifyCalls++;
+    return origVerify(...args);
+  };
+  try {
+    const fresh = caFixture();
+    await validatePath({
+      chain: [fresh.leaf.der, fresh.intermediate.der],
+      anchors: [anchorOf(fresh.root)],
+      hostname: HOST,
+    });
+    assert.equal(verifyCalls, 2, '3-tier chain must verify exactly 2 edges (leaf->int, int->root)');
+  } finally {
+    crypto.subtle.verify = origVerify;
+  }
+});
+
+test('trust anchor pathLenConstraint and extendedKeyUsage are enforced when present', async () => {
+  const rootPl0 = makeCert({ subject: { CN: 'PL0 Anchor' }, ca: true, pathLen: 0 });
+  const inter = makeCert({ subject: { CN: 'Sub CA' }, issuer: rootPl0, ca: true });
+  const leafViaInter = makeCert({ subject: { CN: HOST }, issuer: inter, san: { dns: [HOST] } });
+  await rejectsWithCode(
+    async () => validatePath({
+      chain: [leafViaInter.der, inter.der],
+      anchors: [anchorOf(rootPl0)],
+      hostname: HOST,
+    }),
+    codes.CERT_CONSTRAINT, /pathLenConstraint 0 imposed by "CN=PL0 Anchor"/);
+
+  const directLeaf = makeCert({ subject: { CN: HOST }, issuer: rootPl0, san: { dns: [HOST] } });
+  await validatePath({ chain: [directLeaf.der], anchors: [anchorOf(rootPl0)], hostname: HOST });
+
+  const clientOnlyAnchor = makeCert({ subject: { CN: 'Client Anchor' }, ca: true, eku: ['clientAuth'] });
+  const leafUnderClient = makeCert({ subject: { CN: HOST }, issuer: clientOnlyAnchor, san: { dns: [HOST] } });
+  await rejectsWithCode(
+    async () => validatePath({
+      chain: [leafUnderClient.der],
+      anchors: [anchorOf(clientOnlyAnchor)],
+      hostname: HOST,
+    }),
+    codes.CERT_CONSTRAINT, /serverAuth/);
 });

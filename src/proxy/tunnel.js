@@ -1,70 +1,171 @@
-// The tunnel's readable half, and why it has to be a byte stream.
-//
-// Both dialects finish their handshake holding a buffered reader that may already carry tunnel
-// payload: an HTTP CONNECT reply is read up to its blank line and a SOCKS5 reply to its fixed
-// length, and in both cases the peer is free to have sent application bytes immediately behind it.
-// Those bytes must be delivered first and in order, which is why the socket cannot simply be
-// handed onward.
-//
-// What this replaces was `new ReadableStream({ pull })` — correct, and a plain stream rather than a
-// byte stream. That distinction is invisible until you look at what reads it. The TLS record layer
-// asks for a BYOB reader and quietly falls back to a default one when it cannot have it, so every
-// connection through a proxy lost BYOB reads, and with them `tls.pullBytes`, whose entire job is to
-// decide how much of the socket arrives per boundary crossing.
-//
-// Measured on the edge against one origin, 4 MB, differenced at a single request:
-//
-//     direct     132 socket reads, 31.8 KB average fill
-//     proxied    484 socket reads,  8.7 KB average fill
-//
-// and the knob itself, 1 MB through the record layer, n=15 in one isolate:
-//
-//                       pullBytes 16 KiB     pullBytes 1 MiB
-//     direct            min 25  p50 31       min 73  p50 90     <- 2.9x, the knob works
-//     proxied           min 95  p50 111      min 101 p50 121    <- 6%, the knob is not read
-//
-// So the U-curve recorded against "a real proxied socket" in util/bytes.js was four samples of one
-// configuration. The knob was never reaching the code on that path.
-//
-// The fix is not to copy harder. Once the handshake's leftovers are drained this hands the caller's
-// own view straight to the socket, so a read through a tunnel costs exactly what a read without one
-// costs — no wrapper copy, and the same coalescing.
+// Proxy socket dialling, target validation, abort cleanup, and zero-copy BYOB tunnel streams.
 
-import { ByteReader } from '../util/bytes.js';
+import { ConfigError, ProxyError, codes } from '../errors.js';
+import { ByteReader, quietClose } from '../util/bytes.js';
 
-/**
- * View size handed to a *default* reader of this stream. BYOB readers supply their own view and
- * never see this; it exists so that a caller which does not do BYOB still gets socket-sized chunks
- * rather than whatever the transport felt like emitting.
- */
 const TUNNEL_CHUNK = 65536;
 
 /**
- * Wrap a proxy handshake's buffered reader plus its socket as one byte stream.
- *
- * @param {{ readable: ReadableStream<Uint8Array> }} socket the raw transport
- * @param {import('../util/bytes.js').ByteReader} reader the handshake's reader, possibly holding
- *   bytes that belong to the tunnel
+ * Validate a tunnel target's hostname and port before dialling or composing CONNECT.
+ * Rejects C0/DEL control bytes, whitespace, non-ASCII, and URI authority delimiters.
+ * @param {{ hostname: string, port: number }} target
+ */
+export function validateTarget(target) {
+  if (!target || typeof target.hostname !== 'string' || !target.hostname) {
+    throw new ConfigError(codes.CONFIG_INVALID, 'tunnel target needs a hostname');
+  }
+  if (!Number.isInteger(target.port) || target.port < 1 || target.port > 65535) {
+    throw new ConfigError(
+      codes.CONFIG_INVALID,
+      `tunnel target port ${target.port} is out of range`,
+      { port: target.port },
+    );
+  }
+  if (/[\x00-\x1f\x7f\s]/.test(target.hostname)) {
+    throw new ConfigError(
+      codes.CONFIG_INVALID,
+      'tunnel target hostname contains whitespace or a control character',
+      { hostname: target.hostname },
+    );
+  }
+  if (/[^\x21-\x7e]|[/?#@\\]/.test(target.hostname)) {
+    throw new ConfigError(
+      codes.CONFIG_INVALID,
+      'tunnel target hostname contains non-ASCII or disallowed URI delimiter characters',
+      { hostname: target.hostname },
+    );
+  }
+}
+
+/**
+ * Race an async operation against an AbortSignal, invoking `onAbort` immediately on abort so
+ * sockets/readers never leak even when the underlying promise settles late or never settles.
+ * @template T
+ * @param {AbortSignal | undefined} signal
+ * @param {(reason: unknown) => void} onAbort
+ * @param {() => Promise<T>} fn
+ * @returns {Promise<T>}
+ */
+export async function raceAbort(signal, onAbort, fn) {
+  if (!signal) return fn();
+  signal.throwIfAborted?.();
+  /** @type {(reason?: unknown) => void} */
+  let abortReject;
+  const abortPromise = new Promise((_, rej) => {
+    abortReject = rej;
+  });
+  const handler = () => {
+    const reason = signal.reason ?? new DOMException('The operation was aborted.', 'AbortError');
+    try {
+      onAbort(reason);
+    } catch {
+      /* ignore cleanup failures */
+    }
+    abortReject(reason);
+  };
+  signal.addEventListener('abort', handler, { once: true });
+  let work;
+  try {
+    work = Promise.resolve().then(fn);
+    work.catch(() => {});
+    return await Promise.race([work, abortPromise]);
+  } finally {
+    signal.removeEventListener('abort', handler);
+  }
+}
+
+/**
+ * Open a raw socket and await `socket.opened` with full AbortSignal leak protection.
+ * @param {object} args
+ * @param {string} args.hostname
+ * @param {number} args.port
+ * @param {import('./index.js').ConnectFn} args.connect
+ * @param {'off' | 'on' | 'starttls'} args.secureTransport
+ * @param {AbortSignal} [args.signal]
+ * @param {string} args.label human-readable destination for error messages
+ * @param {boolean} [args.wrapOpenError] wrap `opened` failures as PROXY_UNREACHABLE
+ * @param {Record<string, unknown>} [args.detail]
+ * @returns {Promise<import('./index.js').Duplex>}
+ */
+export async function dialSocket({
+  hostname,
+  port,
+  connect,
+  secureTransport,
+  signal,
+  label,
+  wrapOpenError = false,
+  detail,
+}) {
+  signal?.throwIfAborted?.();
+  let socket;
+  try {
+    socket = connect({ hostname, port }, { secureTransport, allowHalfOpen: false });
+  } catch (cause) {
+    throw new ProxyError(
+      codes.PROXY_UNREACHABLE,
+      `could not open a socket to ${label}: ${cause?.message ?? cause}`,
+      detail,
+    );
+  }
+
+  if (socket.opened) {
+    const closeLate = () => {
+      void quietClose(socket);
+      void Promise.resolve(socket.opened).then(
+        () => quietClose(socket),
+        () => {},
+      );
+    };
+    try {
+      await raceAbort(signal, closeLate, async () => {
+        try {
+          await socket.opened;
+        } catch (cause) {
+          await quietClose(socket);
+          if (wrapOpenError) {
+            throw new ProxyError(
+              codes.PROXY_UNREACHABLE,
+              `connection to ${label} failed: ${cause?.message ?? cause}`,
+              detail,
+            );
+          }
+          throw cause;
+        }
+      });
+    } catch (err) {
+      await quietClose(socket);
+      throw err;
+    }
+  }
+  if (signal?.aborted) {
+    await quietClose(socket);
+    signal.throwIfAborted?.();
+  }
+  return socket;
+}
+
+/**
+ * Wrap a proxy handshake's buffered reader plus its socket as a byte stream, promoting to
+ * direct zero-copy BYOB reads once any handshake leftovers have been drained.
+ * @param {{ readable: ReadableStream<Uint8Array> }} socket
+ * @param {import('../util/bytes.js').ByteReader} reader
  * @returns {ReadableStream<Uint8Array>}
  */
 export function tunnelReadable(socket, reader) {
-  /** Taken once `reader` runs dry, after which every read goes straight to the socket. */
+  /** @type {ReadableStreamBYOBReader | null} */
   let direct = null;
-  /** Buffered stand-in for `reader` when the socket turns out not to be a byte stream. */
   let buffered = reader;
   let promoted = false;
 
-  // Whether a stream is BYOB-capable can only be discovered by asking it for a BYOB reader, and it
-  // cannot be asked while the handshake's reader holds the lock. So: release (safe only because
-  // the guard below proves nothing is buffered), ask, and on refusal re-take a buffered reader —
-  // which is exactly the shape that was here before, for transports that cannot do better. Every
-  // in-process stream in this package's tests is one of those, so this path is well covered.
   const promote = () => {
     if (promoted || buffered.buffered > 0 || buffered.atEof) return;
     promoted = true;
     buffered.releaseLock();
     try {
-      direct = socket.readable.getReader({ mode: 'byob' });
+      direct = /** @type {ReadableStreamBYOBReader} */ (
+        socket.readable.getReader({ mode: 'byob' })
+      );
     } catch {
       buffered = new ByteReader(socket.readable);
     }
@@ -74,21 +175,18 @@ export function tunnelReadable(socket, reader) {
     type: 'bytes',
     autoAllocateChunkSize: TUNNEL_CHUNK,
     async pull(controller) {
-      // autoAllocateChunkSize guarantees a byobRequest even for a default reader, so there is one
-      // path here rather than two.
       const req = controller.byobRequest;
       const view = req.view;
       promote();
       if (direct) {
+        const { byteOffset, byteLength } = view;
+        const bufLen = view.buffer.byteLength;
         const { value, done } = await direct.read(
-          new Uint8Array(view.buffer, view.byteOffset, view.byteLength),
+          new Uint8Array(view.buffer, byteOffset, byteLength),
         );
         if (done) {
-          // Close first: a BYOB request may only be answered with zero bytes once the stream is
-          // closed, and the read has detached the original view, so the answer has to be the
-          // zero-length view the reader handed back rather than a plain respond(0).
           controller.close();
-          req.respondWithNewView(value ?? new Uint8Array(0));
+          req.respondWithNewView(value ?? new Uint8Array(new ArrayBuffer(bufLen), byteOffset, 0));
           return;
         }
         req.respondWithNewView(value);
@@ -107,4 +205,20 @@ export function tunnelReadable(socket, reader) {
       return direct ? direct.cancel(reason) : buffered.cancel(reason);
     },
   });
+}
+
+/**
+ * Wrap a socket and its post-handshake reader into a ProxyTunnel duplex.
+ * @param {import('./index.js').Duplex} socket
+ * @param {import('../util/bytes.js').ByteReader} reader
+ * @returns {import('./http-connect.js').ProxyTunnel}
+ */
+export function tunnelFrom(socket, reader) {
+  return {
+    readable: tunnelReadable(socket, reader),
+    writable: socket.writable,
+    opened: socket.opened,
+    close: () => socket.close?.(),
+    socket,
+  };
 }

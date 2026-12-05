@@ -1,10 +1,10 @@
 /**
- * Build the ordered HPACK field list for a request, pseudo-headers first in curl's order
- * (:method, :scheme, :authority, :path). :path is emitted "without indexing" and the rest
- * "incremental", matching the captured curl encoding.
- *
+ * Build the ordered HPACK field list for a request, emitting all four mandatory pseudo-headers
+ * in `opts.pseudoHeaderOrder` (appending any omitted ones) followed by regular headers.
  * @param {{ method: string, scheme: string, authority: string, path: string,
  *   headers: Array<[string, string]> }} req
+ * @param {{ pseudoHeaderOrder?: string[] | null,
+ *   hpackIndexing?: Record<string, 'incremental'|'without'|'never'> | null }} [opts]
  * @returns {import('./hpack.js').HpackField[]}
  */
 export function buildRequestFields({ method, scheme, authority, path, headers }: {
@@ -13,7 +13,10 @@ export function buildRequestFields({ method, scheme, authority, path, headers }:
     authority: string;
     path: string;
     headers: Array<[string, string]>;
-}, opts?: {}): import("./hpack.js").HpackField[];
+}, opts?: {
+    pseudoHeaderOrder?: string[] | null;
+    hpackIndexing?: Record<string, "incremental" | "without" | "never"> | null;
+}): import("./hpack.js").HpackField[];
 /**
  * @typedef {ReadableStream<Uint8Array> & { completed: Promise<boolean>,
  *   trailers: Promise<Headers | null> }} BodyStream
@@ -21,97 +24,144 @@ export function buildRequestFields({ method, scheme, authority, path, headers }:
 /**
  * @typedef {object} Http2ResponseHead
  * @property {number} status
- * @property {string} statusText always '' — HTTP/2 has no reason phrase
+ * @property {string} statusText
  * @property {Headers} headers
- * @property {string[]} setCookie one entry per set-cookie field, kept separate like the h1 path
+ * @property {string[]} setCookie
  * @property {'2'} httpVersion
  * @property {BodyStream} body
  */
-/**
- * Raised by request() when the connection cannot take the stream but the request PROVABLY was not
- * processed (going away, or refused). It mirrors h1's serverNeverSawIt: only a request the server
- * demonstrably never saw may be re-sent, so client.js can safely open a fresh connection and retry.
- */
+/** Raised when a stream was provably not processed by the peer and may be retried safely. */
 export class Http2Retryable extends Http2Error {
 }
+/**
+ * @typedef {object} Http2ConnectionOptions
+ * @property {import('../transport.js').ConnectionInfo} [info]
+ * @property {number} [initialWindowSize]
+ * @property {number} [connectionWindow]
+ * @property {number} [maxConcurrentStreams]
+ * @property {number} [maxHeaderTableSize]
+ * @property {number} [maxFrameSize]
+ * @property {number} [maxHeaderListSize]
+ * @property {string[]} [pseudoHeaderOrder]
+ * @property {Record<string, 'incremental'|'without'|'never'>} [hpackIndexing]
+ * @property {Array<[number, number]>} [settings]
+ * @property {{ exclusive?: boolean, streamDependency?: number, weight: number } | null} [headersPriority]
+ * @property {number} [maxHeaderBlockBytes]
+ * @property {(goaway: { lastStreamId: number, errorCode: number }) => void} [onDrain]
+ * @property {(err: Error | null) => void} [onClose]
+ */
 export class Http2Connection {
     /**
-     * @param {import('../tls/connect.js').ByteDuplex | { readable: ReadableStream<Uint8Array>,
-     *   writable: WritableStream<Uint8Array> }} duplex plaintext transport (a TLS session's
-     *   plaintextDuplex, or a raw socket for cleartext h2 in tests)
+     * @param {{ readable?: ReadableStream<Uint8Array>, writable?: WritableStream<Uint8Array>,
+     *   record?: import('../tls/record.js').RecordLayer, close?: () => unknown }} duplex
      * @param {Http2ConnectionOptions} [opts]
      */
-    constructor(duplex: import("../tls/connect.js").ByteDuplex | {
-        readable: ReadableStream<Uint8Array>;
-        writable: WritableStream<Uint8Array>;
+    constructor(duplex: {
+        readable?: ReadableStream<Uint8Array>;
+        writable?: WritableStream<Uint8Array>;
+        record?: import("../tls/record.js").RecordLayer;
+        close?: () => unknown;
     }, opts?: Http2ConnectionOptions);
-    _reader: ByteReader;
-    _writer: ByteWriter;
-    _closeTransport: () => any;
+    /** @private */
+    private _record;
+    /** @private */
+    private _reader;
+    /** @private */
+    private _writer;
+    /** @private */
+    private _transport;
     info: import("../transport.js").ConnectionInfo | null;
-    _ourInitialWindow: number;
-    _ourConnWindow: number;
-    _ourMaxConcurrent: number;
-    _ourHeaderTableSize: number;
-    _peerInitialWindow: number;
-    _peerMaxFrameSize: number;
-    _peerMaxConcurrent: number;
-    _peerHeaderTableSize: number;
-    _connRecvWindow: number;
-    _connConsumed: number;
-    _connSendWindow: number;
-    /** @type {Array<() => void>} wakers for senders blocked on the connection window */
-    _connSendWaiters: Array<() => void>;
-    _decoder: HpackDecoder;
-    /** @type {Map<number, any>} live streams by id */
-    _streams: Map<number, any>;
-    _nextStreamId: number;
-    _lastPeerStreamId: number;
-    _continuation: {
-        streamId: any;
-        fragments: Uint8Array<ArrayBuffer>[];
-        bytes: number;
-        frames: number;
-        endStream: boolean;
-    } | null;
-    _maxHeaderBlockBytes: number;
-    /** @type {Array<[number, number]> | null} the SETTINGS flight, ids and order included */
-    _settingsFlight: Array<[number, number]> | null;
-    _pseudoHeaderOrder: string[] | null;
-    _hpackIndexing: Record<string, "without" | "incremental" | "never"> | null;
-    _headersPriority: any;
-    _expectFirstSettings: boolean;
-    _fatal: any;
-    _goaway: {
-        lastStreamId: number;
-        errorCode: number;
-    } | null;
-    _closed: boolean;
-    _onClose: ((err: Error | null) => void) | null;
-    _writeChain: Promise<void>;
+    /** @private */
+    private _ourInitialWindow;
+    /** @private */
+    private _ourConnWindow;
+    /** @private */
+    private _ourMaxConcurrent;
+    /** @private */
+    private _ourHeaderTableSize;
+    /** @private */
+    private _ourMaxFrameSize;
+    /** @private */
+    private _peerInitialWindow;
+    /** @private */
+    private _peerMaxFrameSize;
+    /** @private */
+    private _peerMaxConcurrent;
+    /** @private */
+    private _peerHeaderTableSize;
+    /** @private */
+    private _ackedPeerTableSize;
+    /** @private @type {number | null} */
+    private _minPeerTableSize;
+    /** @private */
+    private _connRecvWindow;
+    /** @private */
+    private _connConsumed;
+    /** @private */
+    private _connSendWindow;
+    /** @private @type {Array<() => void>} */
+    private _connSendWaiters;
+    /** @private */
+    private _decoder;
+    /** @private @type {Map<number, object>} */
+    private _streams;
+    /** @private */
+    private _nextStreamId;
+    /** @private */
+    private _lastPeerStreamId;
+    /** @private */
+    private _continuation;
+    /** @private */
+    private _maxHeaderBlockBytes;
+    /** @private */
+    private _settingsFlight;
+    /** @private */
+    private _pseudoHeaderOrder;
+    /** @private */
+    private _hpackIndexing;
+    /** @private */
+    private _headersPriority;
+    /** @private */
+    private _expectFirstSettings;
+    /** @private @type {Error | null} */
+    private _fatal;
+    /** @private @type {{ lastStreamId: number, errorCode: number } | null} */
+    private _goaway;
+    /** @private */
+    private _closed;
+    /** @private */
+    private _onDrain;
+    /** @private */
+    private _onClose;
+    /** @private */
+    private _writeChain;
+    /** @private */
+    private _pendingControlFrames;
     /** Whether a new request may be dispatched onto this connection right now. */
     canDispatch(): boolean;
     get activeStreams(): number;
-    _sendPreface(): void;
-    /** Serialise a wire write behind every previous one, so a header block is never split by another
-     *  frame and the preface always leads. Mirrors the record layer's write discipline. */
-    _write(bytes: any): Promise<void>;
+    /** @private */
+    private _sendPreface;
+    /** @private */
+    private _write;
+    /** @private */
+    private _writeControl;
     /**
-     * Open a stream and send a request. Resolves once the response header block (the first non-1xx
-     * HEADERS) has arrived; the body streams after.
-     *
+     * Open a stream and send a request, resolving on the first non-1xx response HEADERS.
      * @param {object} req
      * @param {string} req.method
      * @param {string} req.scheme
      * @param {string} req.authority
      * @param {string} req.path
-     * @param {Array<[string, string]>} req.headers already lowercased, connection-specific ones removed
-     * @param {Uint8Array | null} [req.body] buffered whole by the caller, so send flow control is simple
-     * @param {AbortSignal} [req.signal] aborting it RST_STREAMs the stream and rejects its promises;
-     *   this is how a per-request deadline tears down exactly one stream without touching the others
+     * @param {Array<[string, string]>} req.headers
+     * @param {Uint8Array | null} [req.body]
+     * @param {AbortSignal} [req.signal]
+     * @param {number} [req.maxBodyBytes]
+     * @param {import('../util/deadline.js').DeadlineController | null} [req.deadlines]
+     * @param {{ maxBodyBytes?: number }} [opts]
      * @returns {Promise<Http2ResponseHead>}
      */
-    request({ method, scheme, authority, path, headers, body, signal }: {
+    request({ method, scheme, authority, path, headers, body, signal, maxBodyBytes, deadlines }: {
         method: string;
         scheme: string;
         authority: string;
@@ -119,217 +169,121 @@ export class Http2Connection {
         headers: Array<[string, string]>;
         body?: Uint8Array<ArrayBufferLike> | null | undefined;
         signal?: AbortSignal | undefined;
+        maxBodyBytes?: number | undefined;
+        deadlines?: import("../util/deadline.js").DeadlineController | null | undefined;
+    }, opts?: {
+        maxBodyBytes?: number;
     }): Promise<Http2ResponseHead>;
-    _createStream(id: any, method?: string): {
-        id: any;
-        method: string;
-        status: number;
-        head: {
-            promise: Promise<any>;
-            resolve: undefined;
-            reject: undefined;
-            settled: boolean;
-        };
-        responseReceived: boolean;
-        /** @type {Uint8Array[]} */
-        recvQueue: Uint8Array[];
-        recvEnded: boolean;
-        /** @type {number | null} declared content-length, null when absent */
-        declaredLength: number | null;
-        receivedLength: number;
-        /** @type {Error | null} */
-        bodyError: Error | null;
-        /** @type {(() => void) | null} */
-        pullWaiter: (() => void) | null;
-        completed: {
-            promise: Promise<any>;
-            resolve: undefined;
-            reject: undefined;
-            settled: boolean;
-        };
-        trailers: {
-            promise: Promise<any>;
-            resolve: undefined;
-            reject: undefined;
-            settled: boolean;
-        };
-        /** @type {Headers | null} */
-        trailerFields: Headers | null;
-        recvWindow: number;
-        recvConsumed: number;
-        sendWindow: number;
-        /** @type {Array<() => void>} */
-        sendWaiters: Array<() => void>;
-        localEnded: boolean;
-        cancelled: boolean;
-        closed: boolean;
-        rstSent: boolean;
-    };
-    /** Send a header block as HEADERS plus CONTINUATION frames if it overflows one frame. The whole
-     *  run is one write, so no other frame can interleave it (RFC 9113 s6.10). */
-    _sendHeaderBlock(streamId: any, block: any, endStream: any): void;
-    /** Send a request body as DATA frames, respecting stream and connection send windows. */
-    _sendBody(streamId: any, body: any, stream: any): Promise<void>;
-    /** Block until either the stream or the connection send window grows (a WINDOW_UPDATE arrives). */
-    _awaitSendWindow(stream: any): Promise<any>;
-    _wakeSendWaiters(stream: any): void;
-    _makeBodyStream(stream: any): ReadableStream<any> & {
-        completed: any;
-        trailers: any;
-    };
-    _wakePull(stream: any): void;
-    /** Called as the CONSUMER drains `n` bytes: reopen the stream and connection receive windows,
-     *  batched so a byte-at-a-time consumer does not produce a WINDOW_UPDATE storm. */
-    _consumeStream(stream: any, n: any): void;
-    _replenish(stream: any, n: any): void;
-    _replenishConn(n: any): void;
-    _readLoop(): Promise<void>;
-    _dispatchFrame(frame: any): void;
-    _onSettings(flags: any, streamId: any, payload: any): void;
-    _onHeaders(flags: any, streamId: any, payload: any): void;
-    /**
-     * Enforce the raw header-block cap, killing the connection when it is passed.
-     * Connection-level rather than stream-level on purpose: the fragments are HPACK input, and
-     * abandoning a partial block would leave the shared decoder desynchronised for every other
-     * stream — which RFC 9113 s4.3 makes a connection error in its own right.
-     * @returns {boolean} true when assembly may continue
-     */
-    /**
-     * The ONE place the receive half of a stream ends. Checks the arrived length against the declared
-     * one, resets the stream when they disagree, and only then marks the half ended.
-     *
-     * Centralised because the previous shape is what let three bypasses through: the check lived
-     * inline in the DATA/END_STREAM handler, and the two other routes to the same end state — a
-     * response whose HEADERS carried END_STREAM, and a body terminated by trailing HEADERS — simply
-     * did not have it. Either one turned `content-length: 1000` plus ten delivered bytes into a
-     * complete 200, which is precisely the "short body ending cleanly reached the caller as a
-     * complete response" failure the check was added to close. A fourth route added later would have
-     * missed it too. Now there is one door.
-     *
-     * RFC 9110 s8.6 exemptions: for a HEAD response content-length describes the body the request
-     * would have produced, and 204/304 carry no body at all, so no arrived length can be compared.
-     *
-     * @returns {boolean} true when the half ended cleanly; false when the stream was reset
-     */
-    _endRecv(stream: any): boolean;
-    _headerBlockWithinCap(): boolean;
-    _onContinuation(flags: any, payload: any): void;
-    /** A full header block has been assembled: HPACK-decode it (connection-fatal on failure, since
-     *  HPACK state is shared) and route it to the stream as a response head or as trailers. */
-    _completeHeaderBlock(streamId: any, block: any, endStream: any): void;
-    _deliverResponseHead(stream: any, pairs: any, endStream: any): void;
-    _deliverTrailers(stream: any, pairs: any, endStream: any): void;
-    _onData(flags: any, streamId: any, payload: any): void;
-    _onWindowUpdate(streamId: any, payload: any): void;
-    _onRstStream(streamId: any, payload: any): void;
-    _onPing(flags: any, streamId: any, payload: any): void;
-    _onGoaway(payload: any): void;
-    /** Forget a stream: drop it from the table and wake anything blocked on it. */
-    _removeStream(stream: any): void;
-    /** Reject the caller's promises for a stream. Idempotent via the deferreds' settled flags. */
-    _rejectStream(stream: any, err: any): void;
-    /** Send RST_STREAM once, telling the peer to stop spending bandwidth on a stream we gave up on. */
-    _sendRst(stream: any, errorCode: any): void;
-    /** A stream finished cleanly once both halves ended: our request fully sent, END_STREAM received. */
-    _maybeCloseStream(stream: any): void;
-    /** A failure originating with the PEER (its RST_STREAM, its GOAWAY, a connection death): reject
-     *  the caller, never RST back — RFC 9113 s5.4.2 forbids answering a reset with a reset. */
-    _failStream(stream: any, err: any): void;
-    /** A failure originating with US (malformed response, our timeout, flow-control overrun we caught):
-     *  tell the peer with RST_STREAM, then reject the caller. */
-    _resetStream(stream: any, errorCode: any, err: any): void;
-    _die(err: any): void;
-    /**
-     * Graceful shutdown: GOAWAY(NO_ERROR), then close the transport. Any live stream is failed.
-     *
-     * The GOAWAY and the writer close are BEST-EFFORT and are not awaited: a peer that has stopped
-     * reading applies backpressure that never clears, and awaiting a courtesy frame into a full
-     * buffer would hang close() forever — the exact trap the record layer avoids with its grace
-     * window. Only the transport close is awaited, because that is what actually releases the socket.
-     */
+    /** @private */
+    private _createStream;
+    /** @private */
+    private _sendHeaderBlock;
+    /** @private */
+    private _sendBody;
+    /** @private */
+    private _awaitSendWindow;
+    /** @private */
+    private _wakeSendWaiters;
+    /** @private */
+    private _makeBodyStream;
+    /** @private */
+    private _wakePull;
+    /** @private */
+    private _consumeStream;
+    /** @private */
+    private _replenish;
+    /** @private */
+    private _replenishConn;
+    /** @private */
+    private _readLoop;
+    /** @private */
+    private _isIdleOrInvalidClientStream;
+    /** @private */
+    private _dispatchFrame;
+    /** @private */
+    private _onSettings;
+    /** @private */
+    private _onHeaders;
+    /** @private */
+    private _endRecv;
+    /** @private */
+    private _headerBlockWithinCap;
+    /** @private */
+    private _onContinuation;
+    /** @private */
+    private _completeHeaderBlock;
+    /** @private */
+    private _deliverResponseHead;
+    /** @private */
+    private _deliverTrailers;
+    /** @private */
+    private _onData;
+    /** @private */
+    private _onWindowUpdate;
+    /** @private */
+    private _onRstStream;
+    /** @private */
+    private _onPing;
+    /** @private */
+    private _onGoaway;
+    /** @private */
+    private _discardUnread;
+    /** @private */
+    private _removeStream;
+    /** @private */
+    private _rejectStream;
+    /** @private */
+    private _sendRst;
+    /** @private */
+    private _maybeCloseStream;
+    /** @private */
+    private _failStream;
+    /** @private */
+    private _resetStream;
+    /** @private */
+    private _die;
+    /** Graceful shutdown: best-effort GOAWAY(NO_ERROR), fail active streams, close transport. */
     close(): Promise<void>;
-    _settleResolve(d: any, value: any): void;
-    _settleReject(d: any, err: any): void;
+    /** @private */
+    private _teardown;
+    /** @private */
+    private _settleResolve;
+    /** @private */
+    private _settleReject;
 }
-export type Http2ConnectionOptions = {
-    /**
-     * provenance attached to responses
-     */
-    info?: import("../transport.js").ConnectionInfo | undefined;
-    /**
-     * our SETTINGS_INITIAL_WINDOW_SIZE (receive window per
-     * stream). Defaults to curl's 10 MiB; tests lower it to exercise flow control.
-     */
-    initialWindowSize?: number | undefined;
-    /**
-     * the connection receive window we open with a WINDOW_UPDATE
-     * right after SETTINGS. Defaults to curl's 1000 MiB.
-     */
-    connectionWindow?: number | undefined;
-    /**
-     * our advertised SETTINGS_MAX_CONCURRENT_STREAMS.
-     */
-    maxConcurrentStreams?: number | undefined;
-    /**
-     * our advertised SETTINGS_HEADER_TABLE_SIZE.
-     */
-    maxHeaderTableSize?: number | undefined;
-    /**
-     * self-protection cap on a decoded response header list.
-     */
-    maxHeaderListSize?: number | undefined;
-    /**
-     * request pseudo-headers in the order to emit them.
-     * Defaults to curl's `[':method', ':scheme', ':authority', ':path']`. Any of the four left out is
-     * appended rather than dropped — RFC 9113 s8.3.1 makes all four mandatory and a request missing
-     * one is malformed, which is not a fingerprint choice anyone should be able to make by accident.
-     */
-    pseudoHeaderOrder?: string[] | undefined;
-    /**
-     * per-field HPACK
-     * indexing. Which fields enter the dynamic table is part of the fingerprint. Defaults to curl's:
-     * everything incremental except `:path`, which is sent without indexing.
-     */
-    hpackIndexing?: Record<string, "without" | "incremental" | "never"> | undefined;
-    /**
-     * the SETTINGS flight sent in the connection
-     * preface, as [id, value] pairs. Order is significant — an Akamai-style HTTP/2 fingerprint reads
-     * the ids in the order they are sent — so this replaces the flight entirely rather than merging.
-     * Defaults to curl's: MAX_CONCURRENT_STREAMS, INITIAL_WINDOW_SIZE, ENABLE_PUSH.
-     */
-    settings?: [number, number][] | undefined;
-    /**
-     * cap on the RAW bytes of one HEADERS+CONTINUATION run,
-     * before HPACK decoding. Default 262144, matching the decoded cap. This is the bound that stops
-     * a CONTINUATION flood; `maxHeaderListSize` cannot, because it is only reachable once the whole
-     * block has been assembled in memory.
-     */
-    maxHeaderBlockBytes?: number | undefined;
-    /**
-     * called once when the connection dies, so a
-     * registry can drop it.
-     */
-    onClose?: ((err: Error | null) => void) | undefined;
-};
 export type BodyStream = ReadableStream<Uint8Array> & {
     completed: Promise<boolean>;
     trailers: Promise<Headers | null>;
 };
 export type Http2ResponseHead = {
     status: number;
-    /**
-     * always '' — HTTP/2 has no reason phrase
-     */
     statusText: string;
     headers: Headers;
-    /**
-     * one entry per set-cookie field, kept separate like the h1 path
-     */
     setCookie: string[];
     httpVersion: "2";
     body: BodyStream;
 };
+export type Http2ConnectionOptions = {
+    info?: import("../transport.js").ConnectionInfo | undefined;
+    initialWindowSize?: number | undefined;
+    connectionWindow?: number | undefined;
+    maxConcurrentStreams?: number | undefined;
+    maxHeaderTableSize?: number | undefined;
+    maxFrameSize?: number | undefined;
+    maxHeaderListSize?: number | undefined;
+    pseudoHeaderOrder?: string[] | undefined;
+    hpackIndexing?: Record<string, "without" | "incremental" | "never"> | undefined;
+    settings?: [number, number][] | undefined;
+    headersPriority?: {
+        exclusive?: boolean;
+        streamDependency?: number;
+        weight: number;
+    } | null | undefined;
+    maxHeaderBlockBytes?: number | undefined;
+    onDrain?: ((goaway: {
+        lastStreamId: number;
+        errorCode: number;
+    }) => void) | undefined;
+    onClose?: ((err: Error | null) => void) | undefined;
+};
 import { Http2Error } from '../errors.js';
-import { ByteReader } from '../util/bytes.js';
-import { ByteWriter } from '../util/bytes.js';
-import { HpackDecoder } from './hpack.js';

@@ -67,12 +67,23 @@ test('BUG: parseProxy must honour an explicit :80 on an http proxy URL', () => {
   assert.equal(parseProxy('http://proxy.example:80').port, 80);
 });
 
-test('parseProxy: percent-encoded credentials with @ and : round-trip', () => {
-  const cfg = parseProxy('http://al%40dd%3Ain:p%40ss%3Aword@proxy.example:3128');
-  // If these came through still encoded, Basic auth would send the wrong password and the
-  // failure would look like a proxy-side credential problem.
-  assert.equal(cfg.username, 'al@dd:in');
-  assert.equal(cfg.password, 'p@ss:word');
+test('parseProxy: percent-encoded credentials round-trip and ":" in HTTP Basic username is rejected', async () => {
+  const httpCfg = parseProxy('http://al%40ddin:p%40ss%3Aword@proxy.example:3128');
+  assert.equal(httpCfg.username, 'al@ddin');
+  assert.equal(httpCfg.password, 'p@ss:word');
+  // SOCKS5 uses length-prefixed credentials so ":" in username is valid there.
+  const socksCfg = parseProxy('socks5://al%40dd%3Ain:p%40ss%3Aword@proxy.example:1080');
+  assert.equal(socksCfg.username, 'al@dd:in');
+  assert.equal(socksCfg.password, 'p@ss:word');
+  // RFC 7617 forbids ":" in HTTP Basic user-id.
+  await rejectsWithCode(
+    () => parseProxy('http://al%40dd%3Ain:p%40ss%3Aword@proxy.example:3128'),
+    codes.CONFIG_INVALID,
+  );
+  await rejectsWithCode(
+    () => parseProxy({ protocol: 'https', hostname: 'proxy.example', username: 'a:b', password: 'c' }),
+    codes.CONFIG_INVALID,
+  );
 });
 
 test('BUG: parseProxy must reject a malformed percent-escape as CONFIG_INVALID', async () => {
@@ -167,7 +178,7 @@ test('openTunnel: http and https configs dispatch to CONNECT', async () => {
     assert.match(latin1(fake.call.request), /^CONNECT example\.com:443 HTTP\/1\.1\r\n/);
     assert.equal(
       fake.call.opts.secureTransport,
-      typeof proxy === 'string' ? 'on' : 'starttls',
+      typeof proxy === 'string' ? 'on' : 'off',
       'https proxy must be dialled over TLS, plain http must not',
     );
     await tunnel.close();
@@ -378,4 +389,71 @@ test('a direct connection survives a socket whose streams live on the prototype'
   await w.write(utf8('hello'));
   w.releaseLock();
   assert.equal(latin1(await pending), 'hello');
+});
+
+test('parseProxy: externally frozen caller proxy objects are still validated (Symbol brand)', async () => {
+  const fake = fakeProxy(connectScript);
+  // Externally frozen object with CRLF in proxyConnection MUST NOT bypass validation!
+  const evil = Object.freeze({
+    protocol: 'http',
+    hostname: 'proxy.example',
+    port: 3128,
+    proxyConnection: 'keep-alive\r\nEvil: 1',
+  });
+  await rejectsWithCode(
+    () => openTunnel({ proxy: evil, target: TARGET, connect: fake.connect }),
+    codes.CONFIG_INVALID,
+  );
+  // Externally frozen object with bad protocol or non-string hostname must also be rejected.
+  await rejectsWithCode(
+    () => openTunnel({ proxy: Object.freeze({ protocol: 'gopher', hostname: 'h', port: 70 }), target: TARGET, connect: fake.connect }),
+    codes.CONFIG_INVALID,
+  );
+  await rejectsWithCode(
+    () => parseProxy({ protocol: 'http', hostname: 123 }),
+    codes.CONFIG_INVALID,
+  );
+  await rejectsWithCode(
+    () => parseProxy({ protocol: 'http', hostname: 'bad\r\nhost' }),
+    codes.CONFIG_INVALID,
+  );
+  // parseProxy recognizes its own branded output in O(1) (same reference returned).
+  const norm = parseProxy('  http://proxy.example:80  ');
+  assert.equal(norm.port, 80, 'leading/trailing spaces trimmed before explicitPort');
+  assert.equal(parseProxy(norm), norm);
+  assert.equal(fake.calls.length, 0);
+});
+
+test('openTunnel: target validation rejects URI delimiters and non-ASCII', async () => {
+  const fake = fakeProxy(connectScript);
+  for (const hostname of ['a/b', 'a?b', 'a#b', 'user@host', 'a\\b', 'café.example', 'a\x7fb']) {
+    await rejectsWithCode(
+      () => openTunnel({ proxy: null, target: { hostname, port: 443 }, connect: fake.connect }),
+      codes.CONFIG_INVALID,
+    );
+  }
+  assert.equal(fake.calls.length, 0);
+});
+
+test('openDirect: aborting while socket.opened is pending closes the socket even if opened resolves late', async () => {
+  let resolveOpened;
+  let closeCalls = 0;
+  const connect = () => ({
+    readable: new ReadableStream({ pull() {} }),
+    writable: new WritableStream(),
+    opened: new Promise((res) => {
+      resolveOpened = res;
+    }),
+    close: async () => {
+      closeCalls++;
+    },
+  });
+  const ac = new AbortController();
+  const p = openDirect({ target: TARGET, connect, signal: ac.signal });
+  ac.abort(new Error('timed out'));
+  await assert.rejects(() => p, { message: 'timed out' });
+  assert.ok(closeCalls >= 1, 'socket must be closed immediately on abort');
+  resolveOpened();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(closeCalls >= 2, 'late-resolving opened must still trigger close');
 });

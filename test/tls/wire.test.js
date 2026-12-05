@@ -280,3 +280,11 @@ test('rejectsWithCode helper works on async extension paths', async () => {
     decodeExtensionBlock(fromHex('0017'), 'ServerHello');
   }, 'TLS_HANDSHAKE');
 });
+
+test('encodeServerName enforces 0xffff - 5 max length and ALPN rejects 0-length protocol names', () => {
+  throwsCode(() => encodeServerName('a'.repeat(0xffff - 4)), 'CONFIG_INVALID');
+  assert.ok(encodeServerName('a'.repeat(0xffff - 5)).byteLength > 0);
+  throwsCode(() => encodeAlpn(['']), 'CONFIG_INVALID');
+  // 0-length protocol_name in server ALPN response: list_len=1, name_len=0
+  throwsCode(() => decodeAlpn(fromHex('000100')), 'TLS_ALPN');
+});

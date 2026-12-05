@@ -1,74 +1,89 @@
 /**
- * An ephemeral key share: the public half as sent in key_share, plus the private key the
- * eventual ServerHello selection will feed into deriveSharedSecret.
+ * Demand a specific handshake message, turning close, unexpected CCS, HelloRequest, or wrong type
+ * into typed errors.
+ * @private
+ * @param {import('./record.js').HandshakeMessage | { ccs: true } | null} msg
+ * @param {number} type
+ * @param {string} where
+ * @param {{ onHelloRequest?: (() => never) | null }} [opts]
+ * @returns {import('./record.js').HandshakeMessage}
+ */
+export function expectHandshakeMessage(msg: import("./record.js").HandshakeMessage | {
+    ccs: true;
+} | null, type: number, where: string, { onHelloRequest }?: {
+    onHelloRequest?: (() => never) | null;
+}): import("./record.js").HandshakeMessage;
+/**
+ * Invoke `verifyPeer` and extract the validated leaf SPKI DER.
+ * @private
+ * @param {import('./handshake.js').VerifyPeer} verifyPeer
+ * @param {Uint8Array[]} chain
+ * @param {string} hostname
+ * @param {Uint8Array | null} ocspResponse
+ * @returns {Promise<{ peer: { spki: { spkiDer: Uint8Array } }, spki: Uint8Array }>}
+ */
+export function verifyPeerSpki(verifyPeer: import("./handshake.js").VerifyPeer, chain: Uint8Array[], hostname: string, ocspResponse: Uint8Array | null): Promise<{
+    peer: {
+        spki: {
+            spkiDer: Uint8Array;
+        };
+    };
+    spki: Uint8Array;
+}>;
+/**
+ * Wrap a completed RecordLayer in a lazy-duplex TlsSession object.
+ * @private
+ * @param {import('./record.js').RecordLayer} record
+ * @param {object} peer
+ * @param {import('./connect.js').TlsSessionInfo} info
+ * @returns {import('./connect.js').TlsSession}
+ */
+export function createTlsSession(record: import("./record.js").RecordLayer, peer: object, info: import("./connect.js").TlsSessionInfo): import("./connect.js").TlsSession;
+/**
+ * Build a ClientHello and compute/patch its PSK binder when `pskOffer` is present.
+ * @private
+ * @param {Omit<ClientHelloOptions, 'psk'>} helloOpts
+ * @param {import('./handshake.js').OfferedPsk | null} pskOffer
+ * @param {import('./transcript.js').Transcript | null} [transcript]
+ * @returns {Promise<ClientHello>}
+ */
+export function buildClientHelloWithPsk(helloOpts: Omit<ClientHelloOptions, "psk">, pskOffer: import("./handshake.js").OfferedPsk | null, transcript?: import("./transcript.js").Transcript | null): Promise<ClientHello>;
+/**
+ * Ephemeral key share: public wire bytes + private key.
  * @typedef {object} KeyShare
  * @property {number} group
- * @property {Uint8Array} keyExchange raw public key, the exact bytes on the wire
- * @property {CryptoKey} privateKey non-extractable
+ * @property {Uint8Array} keyExchange
+ * @property {CryptoKey | import('./hybrid.js').HybridPrivate} privateKey
  */
 /**
- * Generate an ephemeral key share for one group.
- * `generateKeyPair` is injectable so a recorded handshake can be replayed with the exact private
- * key that produced it. X25519MLKEM768 dispatches to hybrid.js, using the injected ML-KEM
- * implementation from `deps.kem`.
- *
+ * Generate an ephemeral key share for one group (classical WebCrypto or injected hybrid).
  * @param {number} group
  * @param {import('./connect.js').TlsDeps} [deps]
  * @returns {Promise<KeyShare>}
  */
 export function generateKeyShare(group: number, deps?: import("./connect.js").TlsDeps): Promise<KeyShare>;
 /**
- * ECDH/X25519 shared secret. The peer's key is imported in raw form, which is where a malformed
- * point is caught: WebCrypto rejects a point that is not on the curve, so we do not have to
- * implement that check ourselves — but a wrong LENGTH would be accepted by some implementations,
- * so it is checked here first.
- *
+ * Derive an ECDH/X25519 or X25519MLKEM768 shared secret.
  * @param {number} group
- * @param {CryptoKey | import('./hybrid.js').HybridPrivate} privateKey our ephemeral private key
- *   for the group (a compound value for the ML-KEM hybrid)
- * @param {Uint8Array} peerKey the server's raw public key from its key_share
- * @param {import('./connect.js').TlsDeps} [deps] carries the injected ML-KEM implementation the
- *   hybrid group needs; unused by the classical groups
- * @returns {Promise<Uint8Array>} throws on any degenerate or malformed peer key
+ * @param {CryptoKey | import('./hybrid.js').HybridPrivate} privateKey
+ * @param {Uint8Array} peerKey
+ * @param {import('./connect.js').TlsDeps} [deps]
+ * @returns {Promise<Uint8Array>}
  */
 export function deriveSharedSecret(group: number, privateKey: CryptoKey | import("./hybrid.js").HybridPrivate, peerKey: Uint8Array, deps?: import("./connect.js").TlsDeps): Promise<Uint8Array>;
-export function buildClientHello({ hostname, keyShares, random, legacySessionId, ciphers, groups, sigSchemes, alpn, versions, extensionOrder, extraExtensions, omitExtensions, psk, grease, randomBytes, }: {
-    hostname: any;
-    keyShares: any;
-    random: any;
-    legacySessionId: any;
-    ciphers: any;
-    groups?: number[] | undefined;
-    sigSchemes?: number[] | undefined;
-    alpn?: string[] | undefined;
-    versions?: number[] | undefined;
-    extensionOrder?: readonly number[] | undefined;
-    extraExtensions?: never[] | undefined;
-    omitExtensions?: never[] | undefined;
-    psk?: null | undefined;
-    grease?: boolean | undefined;
-    randomBytes?: ((n: any) => Uint8Array<any>) | undefined;
-}): {
-    message: Uint8Array<ArrayBufferLike>;
-    clientRandom: any;
-    legacySessionId: any;
-    offeredCiphers: any;
-    offeredGroups: number[];
-    offeredSigSchemes: number[];
-    offeredExtensions: Set<any>;
-    offeredAlpn: string[];
-};
 /**
- * Patch the real binder over the placeholder `buildClientHello` emitted. Separate from the
- * builder because the binder is derived FROM the built message (truncated), so there is no
- * ordering in which one function could do both.
- * @param {ClientHello} hello a hello built with a psk offer
+ * Build a ClientHello handshake message and offer metadata.
+ * @param {ClientHelloOptions} opts
+ * @returns {ClientHello}
+ */
+export function buildClientHello({ hostname, keyShares, random, legacySessionId, ciphers, groups, sigSchemes, alpn, versions, extensionOrder, extraExtensions, omitExtensions, psk, grease, randomBytes, }: ClientHelloOptions): ClientHello;
+/**
+ * Patch the computed PSK binder over the zero placeholder emitted by `buildClientHello`.
+ * @param {ClientHello} hello
  * @param {Uint8Array} binder
  */
 export function setPskBinder(hello: ClientHello, binder: Uint8Array): void;
 /**
- * A parsed ServerHello. `isHelloRetryRequest` is decided by the random alone (RFC 8446 s4.1.3);
- * everything else is exactly what the wire carried, judged later by the negotiate* functions.
  * @typedef {object} ServerHello
  * @property {number} legacyVersion
  * @property {Uint8Array} random
@@ -79,28 +94,22 @@ export function setPskBinder(hello: ClientHello, binder: Uint8Array): void;
  */
 /**
  * @param {Uint8Array} body
- * @returns {ServerHello} throws on malformed encoding or a compression method other than null
+ * @returns {ServerHello}
  */
 export function parseServerHello(body: Uint8Array): ServerHello;
 /**
- * Decide the negotiated version, and refuse every shape of downgrade.
- *
- * The subtle one is the sentinel check (RFC 8446 s4.1.3): a server that supports TLS 1.3 but was
- * pushed down to 1.2 by an attacker stripping our supported_versions plants a known value in the
- * last 8 bytes of its random. A 1.3-capable client that ignores it is exactly the client the
- * attack targets.
- *
+ * Decide the negotiated version and enforce RFC 8446 s4.1.3 downgrade guards.
  * @param {ServerHello} serverHello
  * @param {{ offeredVersions: number[] }} offer
- * @returns {number} the negotiated version; every downgrade shape throws instead
+ * @returns {number}
  */
 export function negotiateVersion(serverHello: ServerHello, { offeredVersions }: {
     offeredVersions: number[];
 }): number;
 /**
+ * Validate the server's chosen cipher suite against the offer, version family, and GREASE rules.
  * @param {ServerHello} serverHello
- * @param {{ offeredCiphers: number[], version: number }} offer the negotiated version re-checks
- *   the suite's family, so a union offer cannot run a 1.3 suite under 1.2 or the reverse
+ * @param {{ offeredCiphers: number[], version: number }} offer
  * @returns {{ suite: number, params: import('./constants.js').CipherParams }}
  */
 export function negotiateCipher(serverHello: ServerHello, { offeredCiphers, version }: {
@@ -111,27 +120,31 @@ export function negotiateCipher(serverHello: ServerHello, { offeredCiphers, vers
     params: import("./constants.js").CipherParams;
 };
 /**
- * RFC 8446 s4.1.3: the server must echo legacy_session_id verbatim. A mismatch means the
- * ServerHello does not belong to our ClientHello.
+ * RFC 8446 s4.1.3: verify legacy_session_id_echo matches ClientHello.legacy_session_id.
  * @param {ServerHello} serverHello
  * @param {Uint8Array} legacySessionId
- * @returns {void} throws TlsError on mismatch
  */
 export function checkSessionIdEcho(serverHello: ServerHello, legacySessionId: Uint8Array): void;
 /**
- * The server's chosen key share, validated against what we actually offered.
+ * Validate echoed server_name has empty extension_data (RFC 6066 s3).
+ * @private
+ * @param {Map<number, Uint8Array>} extensions
+ * @param {string} where
+ */
+export function checkServerNameEcho(extensions: Map<number, Uint8Array>, where: string): void;
+/**
+ * Extract the server's key_share and pair it with our matching private key.
  * @param {ServerHello} serverHello
- * @param {KeyShare[]} keyShares the shares we generated for the hello
- * @returns {{ group: number, keyExchange: Uint8Array, privateKey: CryptoKey }} the server's
- *   group and public key, paired with OUR private key for it
+ * @param {KeyShare[]} keyShares
+ * @returns {{ group: number, keyExchange: Uint8Array, privateKey: KeyShare['privateKey'] }}
  */
 export function selectServerKeyShare(serverHello: ServerHello, keyShares: KeyShare[]): {
     group: number;
     keyExchange: Uint8Array;
-    privateKey: CryptoKey;
+    privateKey: KeyShare["privateKey"];
 };
 /**
- * HelloRetryRequest: the server names one group and expects a fresh ClientHello.
+ * Parse HelloRetryRequest key_share and optional cookie.
  * @param {ServerHello} serverHello
  * @param {{ offeredGroups: number[] }} offer
  * @returns {{ group: number, cookie: Uint8Array | null }}
@@ -143,17 +156,7 @@ export function parseHelloRetryRequest(serverHello: ServerHello, { offeredGroups
     cookie: Uint8Array | null;
 };
 /**
- * NewSessionTicket (RFC 8446 s4.6.1), the post-handshake message a resumption PSK is minted
- * from. Strict on structure — a truncated field, trailing bytes, or a zero-length ticket ends
- * the connection, because a peer whose post-handshake messages do not parse cannot be trusted
- * to frame the application data either — but faithful to s4.6.1 on extensions: early_data is
- * validated in shape and its value RECORDED but never acted on (0-RTT is deliberately not
- * implemented; see the driver), and unrecognized extensions are ignored, which s4.6.1 makes
- * mandatory ("Clients MUST ignore unrecognized extensions").
- *
- * Lifetime semantics (zero means discard, 604800 s is the cap a client may honour) are POLICY,
- * applied by the ticket store; this function reports what the wire said.
- *
+ * Parse NewSessionTicket (RFC 8446 s4.6.1). Unrecognized extensions are ignored per s4.6.1.
  * @param {Uint8Array} body
  * @returns {{ lifetimeSec: number, ageAdd: number, nonce: Uint8Array, ticket: Uint8Array,
  *   maxEarlyDataSize: number | null }}
@@ -166,36 +169,28 @@ export function parseNewSessionTicket(body: Uint8Array): {
     maxEarlyDataSize: number | null;
 };
 /**
- * The CertificateStatus body of RFC 6066 s8: `status_type(1) || opaque OCSPResponse<1..2^24-1>`.
- * Two carriers share this exact shape — the TLS 1.2 CertificateStatus handshake message, and the
- * extension_data of a TLS 1.3 status_request CertificateEntry extension (RFC 8446 s4.4.2.1) —
- * which is why it is one parser and not two.
- *
+ * Parse CertificateRequest (RFC 8446 s4.3.2).
+ * @private
  * @param {Uint8Array} body
- * @param {string} where named in errors
- * @returns {Uint8Array} the DER OCSPResponse, exactly as sent; its meaning is the trust layer's
- *   problem, not this layer's
+ * @returns {{ context: Uint8Array, extensions: Map<number, Uint8Array> }}
+ */
+export function parseCertificateRequest13(body: Uint8Array): {
+    context: Uint8Array;
+    extensions: Map<number, Uint8Array>;
+};
+/**
+ * Parse CertificateStatus (RFC 6066 s8): status_type ocsp(1) || OCSPResponse<1..2^24-1>.
+ * @param {Uint8Array} body
+ * @param {string} where
+ * @returns {Uint8Array}
  */
 export function parseCertificateStatus(body: Uint8Array, where: string): Uint8Array;
 /**
- * TLS 1.3 Certificate (RFC 8446 s4.4.2): context, then entries carrying per-cert extensions.
- *
- * Entry extensions are policed, not skipped: RFC 8446 s4.4.2 allows a server to send only
- * extensions the ClientHello offered, and s4.2 confines each type to specific messages — for
- * CertificateEntry that is status_request and signed_certificate_timestamp. An extension we
- * cannot attribute to our own offer is either a server confusion or a smuggling attempt, and
- * both end the handshake.
- *
- * Only the LEAF's stapled OCSP response is returned. A server may staple for intermediates too;
- * those staples are validated structurally (they must still be well-formed CertificateStatus)
- * but not consumed — this package checks revocation of the identity it is authenticating, and
- * inventing partial intermediate coverage would imply a guarantee it does not give.
- *
+ * Parse TLS 1.3 Certificate (RFC 8446 s4.4.2), policing per-entry extensions and extracting any
+ * leaf OCSP staple.
  * @param {Uint8Array} body
- * @param {{ offeredExtensions?: Set<number> }} [opts] extension types our ClientHello offered.
- *   Omitting it means "nothing was offered", the fail-closed reading.
- * @returns {{ chain: Uint8Array[], ocspResponse: Uint8Array | null }} DER certificates in wire
- *   order (leaf first), plus the leaf's stapled DER OCSPResponse if the server sent one
+ * @param {{ offeredExtensions?: Set<number> }} [opts]
+ * @returns {{ chain: Uint8Array[], ocspResponse: Uint8Array | null }}
  */
 export function parseCertificate13(body: Uint8Array, { offeredExtensions }?: {
     offeredExtensions?: Set<number>;
@@ -204,9 +199,9 @@ export function parseCertificate13(body: Uint8Array, { offeredExtensions }?: {
     ocspResponse: Uint8Array | null;
 };
 /**
- * TLS 1.2 Certificate (RFC 5246 s7.4.2): a bare list, no context and no per-cert extensions.
+ * Parse TLS 1.2 Certificate (RFC 5246 s7.4.2).
  * @param {Uint8Array} body
- * @returns {Uint8Array[]} DER certificates in wire order, leaf first
+ * @returns {Uint8Array[]}
  */
 export function parseCertificate12(body: Uint8Array): Uint8Array[];
 /**
@@ -218,23 +213,20 @@ export function parseCertificateVerify(body: Uint8Array): {
     signature: Uint8Array;
 };
 /**
- * RFC 8446 s4.4.3: 64 spaces, a context string, a zero byte, then the transcript hash.
+ * RFC 8446 s4.4.3 CertificateVerify signed content.
  * @param {Uint8Array} transcriptHash
  * @param {boolean} [isServer]
  * @returns {Uint8Array}
  */
 export function certificateVerifyContent(transcriptHash: Uint8Array, isServer?: boolean): Uint8Array;
 /**
- * Verify a handshake signature with WebCrypto.
- * `spki` is the DER SubjectPublicKeyInfo lifted straight out of the leaf certificate, so the key
- * used to check the signature is provably the key the trust layer validated.
- *
+ * Verify a handshake signature against the validated leaf's SPKI using WebCrypto.
  * @param {object} args
- * @param {number} args.scheme signature scheme id from the wire
- * @param {Uint8Array} args.spki DER SubjectPublicKeyInfo of the validated leaf
- * @param {Uint8Array} args.signature as received: DER for ECDSA, raw otherwise
- * @param {Uint8Array} args.content the exact bytes the signature must cover
- * @returns {Promise<true>} every failure throws; there is no false
+ * @param {number} args.scheme
+ * @param {Uint8Array} args.spki
+ * @param {Uint8Array} args.signature
+ * @param {Uint8Array} args.content
+ * @returns {Promise<true>}
  */
 export function verifyHandshakeSignature({ scheme, spki, signature, content }: {
     scheme: number;
@@ -243,13 +235,10 @@ export function verifyHandshakeSignature({ scheme, spki, signature, content }: {
     content: Uint8Array;
 }): Promise<true>;
 /**
- * RFC 8422 s5.4. Only named-curve ECDHE is accepted: explicit curves are a decade-dead feature
- * and finite-field DHE would need bignum arithmetic WebCrypto does not expose.
- *
+ * Parse TLS 1.2 named-curve ECDHE ServerKeyExchange (RFC 8422 s5.4).
  * @param {Uint8Array} body
  * @returns {{ group: number, publicKey: Uint8Array, signatureAlgorithm: number,
- *   signature: Uint8Array, signedParams: Uint8Array }} `signedParams` is the exact byte range
- *   the server's signature covers (curve_type through the public key)
+ *   signature: Uint8Array, signedParams: Uint8Array }}
  */
 export function parseServerKeyExchangeEcdhe(body: Uint8Array): {
     group: number;
@@ -259,7 +248,7 @@ export function parseServerKeyExchangeEcdhe(body: Uint8Array): {
     signedParams: Uint8Array;
 };
 /**
- * TLS 1.2 signs client_random || server_random || ServerECDHParams.
+ * TLS 1.2 ServerKeyExchange signed payload: client_random || server_random || ServerECDHParams.
  * @param {Uint8Array} clientRandom
  * @param {Uint8Array} serverRandom
  * @param {Uint8Array} signedParams
@@ -268,119 +257,78 @@ export function parseServerKeyExchangeEcdhe(body: Uint8Array): {
 export function serverKeyExchangeContent(clientRandom: Uint8Array, serverRandom: Uint8Array, signedParams: Uint8Array): Uint8Array;
 /**
  * @param {Uint8Array} publicKey
- * @returns {Uint8Array} framed ClientKeyExchange message
+ * @returns {Uint8Array}
  */
 export function buildClientKeyExchange(publicKey: Uint8Array): Uint8Array;
 /**
  * @param {Uint8Array} verifyData
- * @returns {Uint8Array} framed Finished message
+ * @returns {Uint8Array}
  */
 export function buildFinished(verifyData: Uint8Array): Uint8Array;
 /**
- * Compare a peer Finished against ours. Constant-time in intent: verify_data is derived from
- * secrets the peer must already know, so a timing leak is not a decryption oracle, but there is
- * no reason to leak the prefix length either.
+ * Constant-time Finished verify_data comparison.
  * @param {Uint8Array} received
  * @param {Uint8Array} expected
- * @returns {true} a mismatch throws; there is no false
+ * @returns {true}
  */
 export function checkFinished(received: Uint8Array, expected: Uint8Array): true;
 /**
- * The negotiated ALPN protocol, refusing anything we did not offer.
+ * Validate negotiated ALPN protocol against offered list.
  * @param {Map<number, Uint8Array>} extensions
  * @param {string[]} offeredAlpn
  * @param {string} where
- * @returns {string | null} null when the server declined ALPN entirely
+ * @returns {string | null}
  */
 export function checkAlpn(extensions: Map<number, Uint8Array>, offeredAlpn: string[], where: string): string | null;
+export function describeHandshakeType(t: number): string;
 /**
  * @typedef {object} ClientHelloOptions
- * @property {string} hostname SNI, unless it is an IP literal (then no SNI is sent)
- * @property {Array<{ group: number, keyExchange: Uint8Array }>} keyShares public halves to
- *   offer; empty for a 1.2-only hello, whose wire form must not carry the extension at all
- * @property {Uint8Array} [random] fixed ClientHello.random, for reproducible handshakes
- * @property {Uint8Array} [legacySessionId] fixed legacy_session_id, likewise
- * @property {number[]} [ciphers] default: the union for the offered versions, 1.3 first
- * @property {number[]} [groups] supported_groups, default SUPPORTED_GROUPS
- * @property {number[]} [sigSchemes] default SUPPORTED_SIG_SCHEMES
- * @property {string[]} [alpn] default ['http/1.1']; empty array omits the extension
- * @property {number[]} [versions] default [TLS13, TLS12]
- * @property {Uint8Array[]} [extraExtensions] pre-encoded, sent verbatim (the HRR cookie)
- * @property {number[]} [omitExtensions] extension types to leave out of the hello
- * @property {{ identity: Uint8Array, obfuscatedTicketAge: number, binderLen: number }} [psk]
- *   offer this resumption PSK. Encoded with a zeroed binder placeholder; the caller MUST derive
- *   the real binder over `message.subarray(0, truncatedLength)` and patch it in at
- *   `binderOffset` before the hello touches the wire — a zero binder on the wire is a hello
- *   every honest server must reject.
- * @property {(n: number) => Uint8Array} [randomBytes] injectable randomness
+ * @property {string} hostname SNI, omitted for IP literals
+ * @property {Array<{ group: number, keyExchange: Uint8Array }>} keyShares
+ * @property {Uint8Array} [random]
+ * @property {Uint8Array} [legacySessionId]
+ * @property {number[]} [ciphers]
+ * @property {number[]} [groups]
+ * @property {number[]} [sigSchemes]
+ * @property {string[]} [alpn]
+ * @property {number[]} [versions]
+ * @property {readonly number[] | 'shuffle'} [extensionOrder]
+ * @property {Uint8Array[]} [extraExtensions]
+ * @property {number[]} [omitExtensions]
+ * @property {boolean | number} [grease]
+ * @property {{ identity: Uint8Array, obfuscatedTicketAge: number, binderLen: number } | null} [psk]
+ * @property {(n: number) => Uint8Array} [randomBytes]
  */
 /**
- * The built hello plus everything later steps need to police the server's answer against what
- * was actually offered — negotiation checks must run against this record, never against the
- * defaults they might have come from.
+ * Built ClientHello plus offer metadata needed to police the server's response and reproduce
+ * GREASE/order across a HelloRetryRequest.
  * @typedef {object} ClientHello
- * @property {Uint8Array} message framed handshake message, ready for the record layer
+ * @property {Uint8Array} message
  * @property {Uint8Array} clientRandom
  * @property {Uint8Array} legacySessionId
  * @property {number[]} offeredCiphers
  * @property {number[]} offeredGroups
  * @property {number[]} offeredSigSchemes
- * @property {Set<number>} offeredExtensions extension types present in the hello
+ * @property {Set<number>} offeredExtensions
  * @property {string[]} offeredAlpn
- * @property {number} [binderOffset] psk only: where the binder's bytes sit in `message`
- * @property {number} [truncatedLength] psk only: how many leading bytes of `message` the binder
- *   transcript covers (RFC 8446 s4.2.11.2 truncation — everything except the binders list)
+ * @property {number | false} greaseSeed
+ * @property {number[]} emittedExtensionOrder
+ * @property {number} [binderOffset]
+ * @property {number} [truncatedLength]
  */
-/**
- * Build a ClientHello. Returns the framed handshake message plus the metadata the rest of the
- * handshake needs to police the server's answer.
- *
- * @param {ClientHelloOptions} opts
- * @returns {ClientHello}
- */
-/**
- * Extension emission order, by type. This is not cosmetic: JA3 and JA4 hash the extension list in
- * WIRE ORDER, so the order alone is a large part of what a fingerprinter reads.
- *
- * Captured from curl 8.21.0 / OpenSSL 3.6.3, which sends:
- *   renegotiation_info, server_name, ec_point_formats, supported_groups, ALPN, encrypt_then_mac,
- *   extended_master_secret, post_handshake_auth, signature_algorithms, supported_versions,
- *   psk_key_exchange_modes, key_share
- *
- * Two of those this package does not send, and the reason is the same in both cases — an extension
- * is a claim about what we can do. encrypt_then_mac only applies to CBC suites, which are not
- * offered; post_handshake_auth invites a CertificateRequest after the handshake, which is not
- * implemented. status_request goes the other way: curl does not send it, this package does,
- * because a stapled OCSP response is its only revocation signal. It is placed where OpenSSL puts
- * it when it does send one, right after server_name.
- *
- * Anything not named here keeps its natural position at the end, and pre_shared_key is forced last
- * whatever the caller asks for, because RFC 8446 s4.2.11 defines the binder transcript as the hello
- * truncated just before the binders — a range that only exists if nothing follows them.
- */
-/** `extensionOrder: SHUFFLE_EXTENSIONS` reproduces what Chromium does — see grease.js. */
+/** `extensionOrder: SHUFFLE_EXTENSIONS` shuffles middle extensions like Chromium. */
 export const SHUFFLE_EXTENSIONS: "shuffle";
+/** curl 8.21.0 / OpenSSL 3.6.3 captured extension order. */
 export const CURL_EXTENSION_ORDER: readonly number[];
 export { GROUP_PARAMS };
 /**
- * An ephemeral key share: the public half as sent in key_share, plus the private key the
- * eventual ServerHello selection will feed into deriveSharedSecret.
+ * Ephemeral key share: public wire bytes + private key.
  */
 export type KeyShare = {
     group: number;
-    /**
-     * raw public key, the exact bytes on the wire
-     */
     keyExchange: Uint8Array;
-    /**
-     * non-extractable
-     */
-    privateKey: CryptoKey;
+    privateKey: CryptoKey | import("./hybrid.js").HybridPrivate;
 };
-/**
- * A parsed ServerHello. `isHelloRetryRequest` is decided by the random alone (RFC 8446 s4.1.3);
- * everything else is exactly what the wire carried, judged later by the negotiate* functions.
- */
 export type ServerHello = {
     legacyVersion: number;
     random: Uint8Array;
@@ -391,97 +339,47 @@ export type ServerHello = {
 };
 export type ClientHelloOptions = {
     /**
-     * SNI, unless it is an IP literal (then no SNI is sent)
+     * SNI, omitted for IP literals
      */
     hostname: string;
-    /**
-     * public halves to
-     * offer; empty for a 1.2-only hello, whose wire form must not carry the extension at all
-     */
     keyShares: Array<{
         group: number;
         keyExchange: Uint8Array;
     }>;
-    /**
-     * fixed ClientHello.random, for reproducible handshakes
-     */
     random?: Uint8Array<ArrayBufferLike> | undefined;
-    /**
-     * fixed legacy_session_id, likewise
-     */
     legacySessionId?: Uint8Array<ArrayBufferLike> | undefined;
-    /**
-     * default: the union for the offered versions, 1.3 first
-     */
     ciphers?: number[] | undefined;
-    /**
-     * supported_groups, default SUPPORTED_GROUPS
-     */
     groups?: number[] | undefined;
-    /**
-     * default SUPPORTED_SIG_SCHEMES
-     */
     sigSchemes?: number[] | undefined;
-    /**
-     * default ['http/1.1']; empty array omits the extension
-     */
     alpn?: string[] | undefined;
-    /**
-     * default [TLS13, TLS12]
-     */
     versions?: number[] | undefined;
-    /**
-     * pre-encoded, sent verbatim (the HRR cookie)
-     */
+    extensionOrder?: readonly number[] | "shuffle" | undefined;
     extraExtensions?: Uint8Array<ArrayBufferLike>[] | undefined;
-    /**
-     * extension types to leave out of the hello
-     */
     omitExtensions?: number[] | undefined;
-    /**
-     * offer this resumption PSK. Encoded with a zeroed binder placeholder; the caller MUST derive
-     * the real binder over `message.subarray(0, truncatedLength)` and patch it in at
-     * `binderOffset` before the hello touches the wire — a zero binder on the wire is a hello
-     * every honest server must reject.
-     */
+    grease?: number | boolean | undefined;
     psk?: {
         identity: Uint8Array;
         obfuscatedTicketAge: number;
         binderLen: number;
-    } | undefined;
-    /**
-     * injectable randomness
-     */
+    } | null | undefined;
     randomBytes?: ((n: number) => Uint8Array) | undefined;
 };
 /**
- * The built hello plus everything later steps need to police the server's answer against what
- * was actually offered — negotiation checks must run against this record, never against the
- * defaults they might have come from.
+ * Built ClientHello plus offer metadata needed to police the server's response and reproduce
+ * GREASE/order across a HelloRetryRequest.
  */
 export type ClientHello = {
-    /**
-     * framed handshake message, ready for the record layer
-     */
     message: Uint8Array;
     clientRandom: Uint8Array;
     legacySessionId: Uint8Array;
     offeredCiphers: number[];
     offeredGroups: number[];
     offeredSigSchemes: number[];
-    /**
-     * extension types present in the hello
-     */
     offeredExtensions: Set<number>;
     offeredAlpn: string[];
-    /**
-     * psk only: where the binder's bytes sit in `message`
-     */
+    greaseSeed: number | false;
+    emittedExtensionOrder: number[];
     binderOffset?: number | undefined;
-    /**
-     * psk only: how many leading bytes of `message` the binder
-     * transcript covers (RFC 8446 s4.2.11.2 truncation — everything except the binders list)
-     */
     truncatedLength?: number | undefined;
 };
 import { GROUP_PARAMS } from './constants.js';

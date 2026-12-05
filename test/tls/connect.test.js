@@ -412,22 +412,20 @@ test('HelloRetryRequest still works when both versions were offered, and ClientH
 });
 
 test('a 1.2 server faking the HelloRetryRequest random gets the 1.3 rules, and fails closed', async () => {
-  // HRR is 1.3 by definition, so the dispatch goes to the 1.3 driver no matter what the sender
-  // intended — and an "HRR" from a server that does not actually speak 1.3 cannot survive the
-  // 1.3 rules, whichever it trips first.
+  // HRR is TLS 1.3 by definition (RFC 8446 s4.1.4): negotiateVersion runs on HRR too and
+  // requires legacy_version 0x0303 and supported_versions 0x0304. A 1.2 server sends no
+  // supported_versions extension and is rejected immediately.
   {
-    // With its usual 1.2 suite, the fake dies on the family check: an HRR may only name 1.3 suites.
     const { a, b } = duplexPair();
     const identity = serverIdentity('ec-p256');
     const server = startServer12(b, { serverRandom: HELLO_RETRY_REQUEST_RANDOM });
     await rejectsWithCode(
       () => connectTls({ transport: a, hostname: HOST, verifyPeer: trust12(identity) }),
-      codes.TLS_CIPHER_UNSUPPORTED, /TLS 1\.2 cipher suite 0xc02b under TLS 1\.3/,
+      codes.TLS_VERSION_UNSUPPORTED, /HelloRetryRequest must select TLS 1\.3/,
     );
     await server.done;
   }
   {
-    // Even naming a 1.3 suite only gets it as far as the missing key_share an HRR must carry.
     const { a, b } = duplexPair();
     const identity = serverIdentity('ec-p256');
     const server = startServer12(b, {
@@ -435,10 +433,34 @@ test('a 1.2 server faking the HelloRetryRequest random gets the 1.3 rules, and f
     });
     await rejectsWithCode(
       () => connectTls({ transport: a, hostname: HOST, verifyPeer: trust12(identity) }),
-      codes.TLS_HANDSHAKE, /HelloRetryRequest has no key_share/,
+      codes.TLS_VERSION_UNSUPPORTED, /HelloRetryRequest must select TLS 1\.3/,
     );
     await server.done;
   }
+});
+
+test('PSK usability checks only offered TLS 1.3 cipher suites, ignoring TLS 1.2 suites', async () => {
+  const { a } = duplexPair();
+  await rejectsWithCode(
+    () =>
+      connectTls({
+        transport: a,
+        hostname: HOST,
+        verifyPeer: async () => ({ spki: { spkiDer: new Uint8Array(1) } }),
+        options: {
+          versions: [TLS13, TLS12],
+          // SHA-256 only in TLS 1.3, SHA-384 only in TLS 1.2: a SHA-384 PSK cannot be used!
+          ciphers: [CIPHER.TLS_AES_128_GCM_SHA256, CIPHER.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384],
+          psk: {
+            identity: utf8('t'),
+            psk: new Uint8Array(48),
+            hash: 'SHA-384',
+            obfuscatedTicketAge: () => 0,
+          },
+        },
+      }),
+    codes.CONFIG_INVALID, /no offered TLS 1\.3 cipher suite/,
+  );
 });
 
 // ================================================================ single-version offers

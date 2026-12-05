@@ -741,3 +741,88 @@ test('parseServerHello accepts a legal extensionless TLS 1.2 ServerHello', () =>
     const sh = parseServerHello(body);
     assert.equal(sh.cipherSuite, CIPHER.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256);
   });
+
+test('TLS 1.2 ServerHello rejects echoed pre_shared_key and non-empty server_name', async () => {
+  const identity = serverIdentity('ec-p256');
+  // Non-empty server_name echo (RFC 6066 s3) must fail.
+  {
+    const r = rig({ identity, extraExtensions: [[0, utf8('bad')]] });
+    await rejectsWithCode(() => r.handshake(), codes.TLS_HANDSHAKE, /server_name.*empty extension_data/);
+    await r.server.done;
+  }
+  // Empty server_name echo succeeds.
+  {
+    const { tls, summary } = await roundTrip({ identity, extraExtensions: [[0, new Uint8Array(0)]] });
+    assert.equal(tls.info.version, TLS12);
+    assertClean(summary);
+  }
+  // Echoed pre_shared_key in TLS 1.2 ServerHello (when dual-version ClientHello offered PSK) fails.
+  {
+    const { a, b } = duplexPair();
+    const server = startServer12(b, {
+      identity,
+      extraExtensions: [[41, Uint8Array.of(0, 0)]],
+    });
+    await rejectsWithCode(
+      () =>
+        connectTls({
+          transport: a,
+          hostname: HOST,
+          verifyPeer: trust(identity),
+          options: {
+            versions: [TLS13, TLS12],
+            psk: {
+              identity: utf8('ticket'),
+              psk: new Uint8Array(32).fill(7),
+              hash: 'SHA-256',
+              obfuscatedTicketAge: () => 0,
+            },
+          },
+        }),
+      codes.TLS_HANDSHAKE,
+      /TLS 1\.3-only extension 0x0029/,
+    );
+    await server.done;
+  }
+});
+
+test('TLS 1.2 rejects hybrid group x25519mlkem768 in ServerKeyExchange with TLS_GROUP_UNSUPPORTED', async () => {
+  const identity = serverIdentity('ec-p256');
+  const { a, b } = duplexPair();
+  const dummyPoint = new Uint8Array(32).fill(5);
+  const server = startServer12(b, {
+    identity,
+    group: GROUP.x25519mlkem768,
+    ecdhe: { point: dummyPoint, derive: () => new Uint8Array(32) },
+  });
+  await rejectsWithCode(
+    () =>
+      handshakeTls12({
+        transport: a,
+        hostname: HOST,
+        verifyPeer: trust(identity),
+      }),
+    codes.TLS_GROUP_UNSUPPORTED,
+    /hybrid group 0x11ec/,
+  );
+  await server.done;
+});
+
+test('TLS 1.2 accepts rsa_pss_pss_sha256 in SIG_KIND for RSA suites', async () => {
+  const identity = serverIdentity('rsa');
+  const r = rig({
+    identity,
+    cipher: CIPHER.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+    sigScheme: SIG_SCHEME.rsa_pss_pss_sha256,
+    group: GROUP.x25519,
+  });
+  const { tls, summary } = await (async () => {
+    const tls = await r.handshake({
+      sigSchemes: [SIG_SCHEME.rsa_pss_pss_sha256, SIG_SCHEME.rsa_pss_rsae_sha256],
+    });
+    await tls.close();
+    return { tls, summary: await r.server.done };
+  })();
+  assert.equal(tls.info.cipherSuite, CIPHER.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256);
+  assertClean(summary);
+});

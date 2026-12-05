@@ -1,31 +1,13 @@
-// Connection pool for HTTP/1.1 keep-alive.
-//
-// Scope, stated up front because it is unusual: on the target runtime a socket cannot outlive the
-// request that created it — I/O objects do not cross request contexts — so this pool is
-// per-Client and deliberately not a global. The win it exists for is the crawl-shaped workload:
-// one invocation fetching thirty pages from one host pays one TLS handshake instead of thirty,
-// and a userland handshake is the single most expensive thing this package does.
-//
-// The rule that makes reuse safe, and the one that is worth getting paranoid about:
-//
-//   A connection returns to the pool ONLY after its response body has been read to the exact end
-//   the framing declared. Not "the caller stopped reading", not "it looked finished" — the body's
-//   own completion signal. Handing back a socket with unread bytes on it means the next request
-//   reads the tail of the previous response and attributes it to the wrong request, which is the
-//   worst class of bug an HTTP client can have: it corrupts data silently, under load, and only
-//   sometimes.
-//
-// The second rule follows from the first: a body framed by connection close has no determinate
-// end, so such a connection is never eligible, whatever else is true of it.
+// Per-Client HTTP/1.1 keep-alive connection pool.
+// Invariant: a connection returns to the pool only after its body reaches its declared framed end.
 
 import { TunnelFetchError, codes } from './errors.js';
+import { quietClose, toHex } from './util/bytes.js';
 
 /**
- * Everything that decides whether two requests may share a socket. Mirrors what openConnection
- * consumed to build the connection, because anything that influenced the connection must
- * influence the key.
+ * Inputs that determine whether two requests may share a connection.
  * @typedef {object} PoolKeyInput
- * @property {string} scheme the URL protocol, colon included ('http:' | 'https:')
+ * @property {string} scheme URL protocol with colon ('http:' | 'https:')
  * @property {string} hostname
  * @property {number} port
  * @property {import('./proxy/index.js').ProxyConfig | null | undefined} proxy
@@ -34,46 +16,66 @@ import { TunnelFetchError, codes } from './errors.js';
  */
 
 /**
- * The trust configuration is part of the key. Two requests to the same origin under different
- * verification policies must not share a connection — the peer was validated under one policy and
- * silently reusing it satisfies the other policy without ever having checked it.
- *
+ * Compute the static `proxy|trust|tls` suffix shared by all requests on one Client.
+ * @param {{ proxy: import('./proxy/index.js').ProxyConfig | null | undefined, trust: import('./trust/index.js').TrustConfig | null | undefined, tls: import('./tls/connect.js').TlsOptions | null | undefined }} input
+ * @returns {string}
+ */
+export function poolKeySuffix({ proxy, trust, tls }) {
+  let proxyPart = 'direct';
+  if (proxy) {
+    const auth =
+      proxy.username || proxy.password
+        ? `${proxy.username ?? ''}${proxy.password ? `:${hashString(proxy.password)}` : ''}@`
+        : '';
+    const pc =
+      proxy.proxyConnection === undefined
+        ? 'keep-alive'
+        : proxy.proxyConnection === null
+          ? 'null'
+          : String(proxy.proxyConnection);
+    proxyPart = `${proxy.protocol}://${auth}${proxy.hostname}:${proxy.port};pc=${pc}`;
+  }
+  const trustPart = trustFingerprint(trust);
+  const tlsPart = tls && Object.keys(tls).length ? JSON.stringify(canonicalValue(tls)) : '-';
+  return `${proxyPart}|${trustPart}|${tlsPart}`;
+}
+
+/**
+ * Build the pool isolation key covering origin, proxy, trust policy, and TLS options.
  * @param {PoolKeyInput} input
  * @returns {string}
  */
 export function poolKey({ scheme, hostname, port, proxy, trust, tls }) {
-  const proxyPart = proxy
-    ? `${proxy.protocol}://${proxy.username ? `${proxy.username}@` : ''}${proxy.hostname}:${proxy.port}`
-    : 'direct';
-  const trustPart = trustFingerprint(trust);
-  const tlsPart = tls && Object.keys(tls).length ? JSON.stringify(sortedEntries(tls)) : '-';
-  return `${scheme}//${hostname}:${port}|${proxyPart}|${trustPart}|${tlsPart}`;
+  return `${scheme}//${hostname}:${port}|${poolKeySuffix({ proxy, trust, tls })}`;
+}
+
+/**
+ * Dual-seed FNV-1a 64-bit hex digest so proxy passwords never appear in plaintext inside pool keys.
+ * @param {string} s
+ * @returns {string}
+ */
+function hashString(s) {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    h1 = Math.imul(h1 ^ (c & 0xff), 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ ((c >>> 8) & 0xff) ^ (c & 0xff), 0x85ebca6b) >>> 0;
+  }
+  return `${h1.toString(16).padStart(8, '0')}${h2.toString(16).padStart(8, '0')}`;
 }
 
 function trustFingerprint(trust) {
   const mode = trust?.mode ?? 'system';
-  // The fingerprint must cover exactly the fields the VERIFIER reads for this mode — no fewer, or
-  // a connection validated under one policy serves a request under another; no more, or the pool
-  // is split along axes that make no difference. src/trust/index.js states the set per mode by
-  // rejecting every other key outright (`forbidKeys`), so this mirrors those lists.
   const rev = `rev=${trust?.revocation ?? 'staple'}`;
   const pins = `pins=${[...(trust?.pins ?? [])].sort().join(',')}`;
-  // Anchors matter even when they are absent: omitting them means the system store, and a policy
-  // pinned against custom anchors is not the policy pinned against the system store.
   const anchors =
     trust?.anchors === undefined
       ? 'anchors=system'
-      : `anchors=${trust.anchors.length}:${anchorDigest(trust.anchors)}`;
+      : `anchors=${(trust.anchors ?? []).length}:${anchorDigest(trust.anchors)}`;
 
-  // 'none' forbids anchors/verify/revocation, so pins are the only thing that can vary — and they
-  // DO vary: pin-only trust still enforces them.
   if (mode === 'none') return `none|${pins}`;
-  if (mode === 'custom') {
-    // Two different callbacks are two different policies and we cannot compare functions, so a
-    // custom policy never shares a connection. Correct, and cheap: custom trust is rare.
-    // ('custom' forbids anchors/pins/revocation — the callback owns the whole decision.)
-    return `custom:${customCounter(trust.verify)}`;
-  }
+  if (mode === 'custom') return `custom:${customCounter(trust.verify)}`;
   if (mode === 'system') return `system|${rev}`;
   if (mode === 'anchors') return `anchors:${(trust.anchors ?? []).length}:${anchorDigest(trust.anchors)}|${rev}`;
   if (mode === 'pinned') return `pinned|${pins}|${anchors}|${rev}`;
@@ -94,44 +96,72 @@ function customCounter(fn) {
 
 const anchorDigests = new WeakMap();
 
-/**
- * Order-sensitive digest of anchor material.
- *
- * Every byte is hashed. An earlier version sampled every 97th byte to save work and two anchor
- * sets of equal length that differed only in the middle produced the same key — which would have
- * let a connection validated against one anchor set serve a request that asked for a different
- * one. Cheap-and-approximate is the wrong trade when the output decides whether two security
- * policies are the same policy. The result is memoised per array, so the cost is paid once.
- */
+/** Order-sensitive full-byte digest of anchor material, memoised per array reference. */
 function anchorDigest(anchors = []) {
-  const cached = typeof anchors === 'object' ? anchorDigests.get(anchors) : undefined;
+  if (!anchors) return '0';
+  const isObj = typeof anchors === 'object';
+  const cached = isObj ? anchorDigests.get(anchors) : undefined;
   if (cached !== undefined) return cached;
 
   let h = 0x811c9dc5;
   const mix = (byte) => {
     h = Math.imul(h ^ byte, 0x01000193) >>> 0;
   };
-  for (const a of anchors) {
-    const isText = typeof a === 'string';
-    const len = isText ? a.length : (a?.byteLength ?? 0);
-    // Length is folded in separately so concatenation cannot forge an equal digest.
+  const mixBytes = (bytes) => {
+    const len = bytes.byteLength;
     mix(len & 0xff);
     mix((len >>> 8) & 0xff);
     mix((len >>> 16) & 0xff);
-    if (isText) for (let i = 0; i < len; i++) mix(a.charCodeAt(i) & 0xff);
-    else for (let i = 0; i < len; i++) mix(a[i]);
-    mix(0xff); // separator, so ['ab','c'] and ['a','bc'] differ
+    for (let i = 0; i < len; i++) mix(bytes[i]);
+  };
+  for (const a of anchors) {
+    if (a == null) {
+      mix(0);
+    } else if (typeof a === 'string') {
+      mix(1);
+      const len = a.length;
+      mix(len & 0xff);
+      mix((len >>> 8) & 0xff);
+      mix((len >>> 16) & 0xff);
+      for (let i = 0; i < len; i++) mix(a.charCodeAt(i) & 0xff);
+    } else {
+      mix(2);
+      const bytes =
+        a instanceof Uint8Array
+          ? a
+          : ArrayBuffer.isView(a)
+            ? new Uint8Array(a.buffer, a.byteOffset, a.byteLength)
+            : (a.spkiDer ?? a.spki?.spkiDer ?? a.raw ?? null);
+      if (bytes && typeof bytes.byteLength === 'number') {
+        mixBytes(bytes);
+      } else {
+        mix(0);
+      }
+      if (a.subjectBytes instanceof Uint8Array) {
+        mix(3);
+        mixBytes(a.subjectBytes);
+      }
+    }
+    mix(0xff);
   }
   const out = h.toString(16);
-  if (typeof anchors === 'object') anchorDigests.set(anchors, out);
+  if (isObj) anchorDigests.set(anchors, out);
   return out;
 }
 
-const sortedEntries = (o) => Object.entries(o).sort(([a], [b]) => (a < b ? -1 : 1));
+/** Recursively canonicalise nested TLS option objects and binary views for deterministic JSON. */
+function canonicalValue(v) {
+  if (v == null || typeof v !== 'object') return v;
+  if (ArrayBuffer.isView(v)) {
+    return { $b: toHex(new Uint8Array(v.buffer, v.byteOffset, v.byteLength)) };
+  }
+  if (Array.isArray(v)) return v.map(canonicalValue);
+  return Object.entries(v)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([k, val]) => [k, canonicalValue(val)]);
+}
 
 /**
- * What the pool stores: the connection object openConnection resolves to. The pool itself only
- * ever calls `close?.()`, but naming the real type keeps take() useful to a caller.
  * @typedef {import('./transport.js').Connection} PooledConnection
  */
 
@@ -142,8 +172,7 @@ const sortedEntries = (o) => Object.entries(o).sort(([a], [b]) => (a < b ? -1 : 
  */
 
 /**
- * Running counters, never reset. `discarded` includes connections refused at release time;
- * `evicted` counts victims pushed out by a newer release under a full pool.
+ * Running counters, never reset.
  * @typedef {object} PoolStats
  * @property {number} hits
  * @property {number} misses
@@ -157,11 +186,15 @@ export class ConnectionPool {
    * @param {PoolOptions} [opts]
    */
   constructor({ maxPerKey = 6, maxTotal = 24 } = {}) {
-    /** @type {Map<string, Array<{conn: PooledConnection}>>} */
+    /** @private @type {Map<string, Array<{ conn: PooledConnection }>>} */
     this._idle = new Map();
+    /** @private */
     this._total = 0;
+    /** @private */
     this._maxPerKey = maxPerKey;
+    /** @private */
     this._maxTotal = maxTotal;
+    /** @private */
     this._closed = false;
     /** @type {PoolStats} */
     this.stats = { hits: 0, misses: 0, released: 0, discarded: 0, evicted: 0 };
@@ -172,7 +205,7 @@ export class ConnectionPool {
   }
 
   /**
-   * Take an idle connection for `key`, or null. Most-recently-used first: it is likeliest live.
+   * Take an idle connection for `key` (MRU first), or null.
    * @param {string} key
    * @returns {PooledConnection | null}
    */
@@ -191,43 +224,52 @@ export class ConnectionPool {
   }
 
   /**
-   * Offer a connection back. Callers must have proven the body reached its declared end; this
-   * method cannot verify that and deliberately does not pretend to — `eligible` is the caller's
-   * assertion, and the one place it is computed is the HTTP framing layer.
-   * Idle entries carry no age, deliberately. Ageing them out would only narrow the window in
-   * which a peer reaps a socket we still believe in, never close it — the peer can hang up at any
-   * instant, including the one after the check. What actually makes reuse safe is the recovery in
-   * sendAndReceive(): a reused connection that ends without producing one response byte is proof
-   * the request was never seen, and it is re-sent on a fresh connection. An age field would look
-   * like a second line of defence while being neither necessary nor sufficient.
-   *
+   * Offer a connection back. Callers must have proven the body reached its declared framed end.
+   * Evicts the oldest idle entry per-key or globally (across all keys) before accepting the newest.
    * @param {string} key
    * @param {PooledConnection} conn
    * @param {boolean} eligible
    * @returns {boolean} whether the connection was retained
    */
   release(key, conn, eligible) {
-    if (this._closed || !eligible) {
+    if (this._closed || !eligible || this._maxPerKey <= 0 || this._maxTotal <= 0) {
       this.stats.discarded++;
-      void discard(conn);
+      void quietClose(conn);
       return false;
     }
-    const list = this._idle.get(key) ?? [];
-    if (list.length >= this._maxPerKey || this._total >= this._maxTotal) {
-      // Drop the oldest rather than refusing the newest: the newest is the one just proven alive.
-      const victim = list.shift() ?? null;
-      if (victim) {
-        this._total--;
-        this.stats.evicted++;
-        void discard(victim.conn);
-      } else {
-        this.stats.discarded++;
-        void discard(conn);
-        return false;
+    let list = this._idle.get(key);
+    if (list && list.length >= this._maxPerKey) {
+      const victim = list.shift();
+      this._total--;
+      this.stats.evicted++;
+      void quietClose(victim.conn);
+      if (list.length === 0) {
+        this._idle.delete(key);
+        list = undefined;
       }
     }
+    if (this._total >= this._maxTotal) {
+      for (const [oldKey, oldList] of this._idle) {
+        if (oldList.length === 0) {
+          this._idle.delete(oldKey);
+          continue;
+        }
+        const victim = oldList.shift();
+        if (oldList.length === 0) {
+          this._idle.delete(oldKey);
+          if (oldKey === key) list = undefined;
+        }
+        this._total--;
+        this.stats.evicted++;
+        void quietClose(victim.conn);
+        break;
+      }
+    }
+    if (!list) {
+      list = [];
+      this._idle.set(key, list);
+    }
     list.push({ conn });
-    this._idle.set(key, list);
     this._total++;
     this.stats.released++;
     return true;
@@ -240,11 +282,11 @@ export class ConnectionPool {
    */
   discard(conn) {
     this.stats.discarded++;
-    return discard(conn);
+    return quietClose(conn);
   }
 
   /**
-   * Close everything. A Client that is done must call this or sockets leak for the isolate.
+   * Close all idle connections and mark the pool closed.
    * @returns {Promise<void>}
    */
   async closeAll() {
@@ -253,20 +295,13 @@ export class ConnectionPool {
     for (const list of this._idle.values()) for (const e of list) all.push(e.conn);
     this._idle.clear();
     this._total = 0;
-    await Promise.all(all.map(discard));
+    await Promise.all(all.map(quietClose));
   }
 
+  /** @private */
   _assertOpen() {
     if (this._closed) {
       throw new TunnelFetchError(codes.POOL_CLOSED, 'the connection pool has been closed');
     }
-  }
-}
-
-async function discard(conn) {
-  try {
-    await conn?.close?.();
-  } catch {
-    /* a connection being discarded is already suspect; its close failing changes nothing */
   }
 }

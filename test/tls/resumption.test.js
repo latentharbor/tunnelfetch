@@ -772,3 +772,71 @@ test("require-staple disables resumption: every connection re-proves revocation"
     await client.close();
   }
 });
+
+test('TicketStore enforces maxKeys LRU eviction, handles maxPerKey <= 0, and copies identity', () => {
+  const makeTicket = (id) => ({
+    identity: id,
+    psk: new Uint8Array(32).fill(1),
+    hash: 'SHA-256',
+    cipherSuite: AES128,
+    lifetimeSec: 3600,
+    ageAdd: 0,
+    maxEarlyDataSize: null,
+    alpnProtocol: null,
+    peer: null,
+  });
+
+  // maxPerKey <= 0 returns false and stores nothing
+  const zeroCap = new TicketStore({ maxPerKey: 0 });
+  assert.equal(zeroCap.put('k1', makeTicket(utf8('a'))), false);
+  assert.equal(zeroCap.size, 0);
+  assert.equal(zeroCap._byKey.size, 0);
+
+  // maxKeys LRU eviction keeps most-recently-used keys
+  const lru = new TicketStore({ maxKeys: 2, maxPerKey: 2 });
+  lru.put('k1', makeTicket(utf8('t1')));
+  lru.put('k2', makeTicket(utf8('t2')));
+  // Refresh k1 so k2 becomes least-recently-used
+  lru.put('k1', makeTicket(utf8('t1b')));
+  lru.put('k3', makeTicket(utf8('t3')));
+  assert.equal(lru.take('k2'), null, 'LRU key k2 must have been evicted');
+  assert.ok(lru.take('k1'), 'refreshed key k1 must remain');
+  assert.ok(lru.take('k3'), 'new key k3 must remain');
+
+  // identity is detached via .slice() so it does not pin large backing buffers
+  const huge = new Uint8Array(128 * 1024);
+  const view = huge.subarray(10, 20);
+  view.fill(0xab);
+  const store = new TicketStore();
+  store.put('detach', makeTicket(view));
+  view.fill(0x00);
+  const taken = store.take('detach');
+  assert.equal(taken.identity.buffer.byteLength, 10, 'stored identity must not pin 128 KiB buffer');
+  assert.equal(taken.identity[0], 0xab, 'stored identity must be copied, not aliased');
+});
+
+test('shared TicketStore survives Client.close() and resumes across independent Clients', async () => {
+  const { connect } = ticketingConnect();
+  const shared = new TicketStore({ now: () => NOW });
+  const c1 = new Client({
+    connect, forceTunnel: true, http2: false, keepAlive: false,
+    trust: { mode: 'anchors', anchors: [fx.root.der] }, now: NOW, tickets: shared,
+  });
+  const r1 = await c1.fetch(`https://${HOST}/one`);
+  assert.equal(await r1.text(), 'ok');
+  assert.equal(r1.tunnelfetch.tls.resumed, false);
+  await c1.close();
+  assert.equal(shared.size, 1, 'closing a Client must not wipe an externally shared TicketStore');
+
+  const c2 = new Client({
+    connect, forceTunnel: true, http2: false, keepAlive: false,
+    trust: { mode: 'anchors', anchors: [fx.root.der] }, now: NOW, tickets: shared,
+  });
+  try {
+    const r2 = await c2.fetch(`https://${HOST}/two`);
+    assert.equal(await r2.text(), 'ok');
+    assert.equal(r2.tunnelfetch.tls.resumed, true, 'second Client must resume from shared TicketStore');
+  } finally {
+    await c2.close();
+  }
+});

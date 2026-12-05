@@ -913,8 +913,168 @@ test('allowUnperformableCiphers puts the real curl list on the wire, unperformab
     clientOptions: { ciphers: real, allowUnperformableCiphers: true, ciphersImpl: undefined },
   });
   const offered = state.clientHellos[0].cipherSuites;
+  assert.ok(offered.includes(0x1303), '0x1303 must not be stripped when allowUnperformableCiphers is true');
   assert.ok(offered.includes(0x002f), 'the unperformable suite was dropped despite the opt-in');
   assert.ok(offered.includes(0xc013), 'the unperformable suite was dropped despite the opt-in');
+});
+
+// ------------------------------------------------------------------ Phase 1 security regressions
+
+test('TLS 1.3 CertificateVerify forbids RSASSA-PKCS1-v1_5 schemes (RFC 8446 s4.4.3)', async () => {
+  const { SIG_SCHEME } = await import('../../src/tls/constants.js');
+  const identity = testIdentity('rsa-pss');
+  for (const pkcs1 of [SIG_SCHEME.rsa_pkcs1_sha256, SIG_SCHEME.rsa_pkcs1_sha384, SIG_SCHEME.rsa_pkcs1_sha512]) {
+    await failPair(
+      { identity, server: { cvScheme: pkcs1 } },
+      codes.TLS_SIGALG_UNSUPPORTED,
+      /forbidden in TLS 1\.3/,
+    );
+  }
+});
+
+test('TLS 1.3 CertificateVerify rejects signature schemes not offered in signature_algorithms', async () => {
+  const { SIG_SCHEME } = await import('../../src/tls/constants.js');
+  const identity = testIdentity('ecdsa-p384');
+  await failPair(
+    {
+      identity,
+      clientOptions: { sigSchemes: [SIG_SCHEME.ecdsa_secp256r1_sha256] },
+      server: { cvScheme: SIG_SCHEME.ecdsa_secp384r1_sha384 },
+    },
+    codes.TLS_SIGALG_UNSUPPORTED,
+    /not offered in signature_algorithms/,
+  );
+});
+
+test('HRR validates legacy_version, supported_versions, and RFC 8446 s4.2 extension allowlist', async () => {
+  const identity = testIdentity('ecdsa-p256');
+  await failPair(
+    { identity, server: { hrr: { group: GROUP.secp256r1, legacyVersion: 0x0304 } } },
+    codes.TLS_HANDSHAKE,
+    /legacy_version/,
+  );
+  await failPair(
+    { identity, server: { hrr: { group: GROUP.secp256r1, omitSupportedVersions: true } } },
+    codes.TLS_VERSION_UNSUPPORTED,
+    /was not offered/,
+  );
+  await failPair(
+    {
+      identity,
+      server: {
+        hrr: {
+          group: GROUP.secp256r1,
+          extraExtensions: [rawExtension(EXTENSION.server_name, new Uint8Array(0))],
+        },
+      },
+    },
+    codes.TLS_HANDSHAKE,
+    /not permitted in HelloRetryRequest/,
+  );
+});
+
+test('TLS 1.3 ServerHello enforces RFC 8446 s4.2 extension allowlist', async () => {
+  const identity = testIdentity('ecdsa-p256');
+  await failPair(
+    {
+      identity,
+      server: { shExtra: [rawExtension(EXTENSION.server_name, new Uint8Array(0))] },
+    },
+    codes.TLS_HANDSHAKE,
+    /not permitted in ServerHello/,
+  );
+});
+
+test('EncryptedExtensions rejects illegal extensions and non-empty server_name echo', async () => {
+  const identity = testIdentity('ecdsa-p256');
+  for (const badExt of [
+    EXTENSION.key_share,
+    EXTENSION.supported_versions,
+    EXTENSION.signature_algorithms,
+    EXTENSION.psk_key_exchange_modes,
+  ]) {
+    await failPair(
+      {
+        identity,
+        server: { eeExtra: [rawExtension(badExt, new Uint8Array(0))] },
+      },
+      codes.TLS_HANDSHAKE,
+      /EncryptedExtensions contains illegal extension/,
+    );
+  }
+  await failPair(
+    {
+      identity,
+      server: { eeExtra: [rawExtension(EXTENSION.server_name, utf8('bad'))] },
+    },
+    codes.TLS_HANDSHAKE,
+    /server_name.*empty extension_data/,
+  );
+  // Empty server_name echo in EncryptedExtensions is legal (RFC 6066 s3).
+  const { tls } = await connectPair({
+    identity,
+    server: { eeExtra: [rawExtension(EXTENSION.server_name, new Uint8Array(0))] },
+  });
+  assert.equal(tls.info.version, TLS13);
+});
+
+test('HRR preserves GREASE values and shuffled extension order between ClientHello1 and ClientHello2', async () => {
+  const { SHUFFLE_EXTENSIONS } = await import('../../src/tls/handshake-messages.js');
+  const { isGrease } = await import('../../src/tls/grease.js');
+  const identity = testIdentity('ecdsa-p256');
+  const { state } = await connectPair({
+    identity,
+    clientOptions: { grease: true, extensionOrder: SHUFFLE_EXTENSIONS },
+    server: { hrr: { group: GROUP.secp256r1, cookie: utf8('retry-cookie') } },
+    deps: { randomBytes: seededBytes(4242) },
+  });
+  assert.equal(state.clientHellos.length, 2);
+  const [ch1, ch2] = state.clientHellos;
+  assert.deepEqual(ch2.cipherSuites, ch1.cipherSuites, 'GREASE cipher must be invariant across HRR');
+  const types1 = [...ch1.extensions.keys()];
+  const types2 = [...ch2.extensions.keys()];
+  assert.equal(types1[0], types2[0], 'leading GREASE extension must be invariant across HRR');
+  assert.equal(types1.at(-1), types2.at(-1), 'trailing GREASE extension must be invariant across HRR');
+  assert.ok(isGrease(types1[0]) && isGrease(types1.at(-1)));
+  // Excluding cookie (added in CH2), every extension keeps the exact same order.
+  assert.deepEqual(
+    types2.filter((t) => t !== EXTENSION.cookie),
+    types1,
+    'ClientHello2 must keep the exact shuffled extension order of ClientHello1',
+  );
+});
+
+test('TLS 1.3 CertificateRequest context is echoed verbatim in the empty client Certificate', async () => {
+  const identity = testIdentity('ecdsa-p256');
+  const reqCtx = Uint8Array.from([0xde, 0xad, 0xbe, 0xef, 0x01]);
+  const { tls, state } = await connectPair({
+    identity,
+    server: { requestCertificate: reqCtx },
+  });
+  assert.equal(tls.info.certificateRequested, true);
+  assert.equal(state.finishedVerified, true);
+  eq(state.clientCertRequestContext, reqCtx, 'echoed certificate_request_context');
+  assert.equal(state.clientCertificateList.byteLength, 0, 'empty certificate_list');
+});
+
+test('pre-ServerHello CCS in TLS 1.3-only mode is rejected, not silently dropped', async () => {
+  const identity = testIdentity('ecdsa-p256');
+  await failPair(
+    { identity, server: { preServerHelloCcs: true } },
+    codes.TLS_RECORD,
+    /change_cipher_spec before ServerHello/,
+  );
+});
+
+test('connectTls forwards padding and shutdownGraceMs options to RecordLayer', async () => {
+  const identity = testIdentity('ecdsa-p256');
+  const paddingFn = () => 16;
+  const { tls } = await connectPair({
+    identity,
+    clientOptions: { padding: paddingFn, shutdownGraceMs: 42 },
+  });
+  assert.equal(tls.record._padding, paddingFn);
+  assert.equal(tls.record._shutdownGraceMs, 42);
 });
 
 test('a server that takes an unperformable offer fails with a message naming the choice', async () => {

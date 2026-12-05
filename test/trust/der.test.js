@@ -122,6 +122,16 @@ test('readOid: decoding, the 2.x split, and minimality', async () => {
   await rejects(() => read(0x06, 0x00), /empty/);
   await rejects(() => read(0x06, 0x02, 0x80, 0x01), /non-minimal sub-identifier/);
   await rejects(() => read(0x06, 0x02, 0x2a, 0x81), /truncated sub-identifier/);
+  // Exact max safe 53-bit integer: (2^53 - 1) = 9007199254740991 -> 8 base-128 bytes
+  assert.equal(
+    read(0x06, 0x09, 0x2a, 0x8f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f),
+    '1.2.9007199254740991',
+  );
+  // 2^53 overflows safe JS integers and must be refused
+  await rejects(
+    () => read(0x06, 0x09, 0x2a, 0x90, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00),
+    /too large/,
+  );
 });
 
 test('readBitString: unused bits bounded and zero-padded', async () => {
@@ -180,6 +190,9 @@ test('UTCTime: pivot at 50, Z required, no fractions', async () => {
 test('GeneralizedTime: 4-digit year, Z required, no fractions', async () => {
   assert.equal(gen('20500101000000Z'), Date.UTC(2050, 0, 1));
   assert.equal(gen('19700101000000Z'), 0);
+  // Years 0000..0099 must not suffer Date.UTC's +1900 shift.
+  assert.equal(new Date(gen('00500101000000Z')).getUTCFullYear(), 50);
+  assert.equal(new Date(gen('00000101000000Z')).getUTCFullYear(), 0);
   await rejects(() => gen('20500101000000.123Z'), /malformed GeneralizedTime/);
   await rejects(() => gen('20500101000000'), /malformed/);
   await rejects(() => gen('205001010000Z'), /malformed/);
@@ -196,6 +209,9 @@ test('string types enforce their alphabets', async () => {
   await rejects(() => str(0x13, 0x2a), /PrintableString alphabet/); // '*'
   assert.equal(str(0x16, 0x61, 0x40, 0x62), 'a@b'); // IA5
   await rejects(() => str(0x16, 0xc3), /non-ASCII/);
+  assert.equal(str(0x1a, 0x20, 0x41, 0x7e), ' A~'); // VisibleString 0x20..0x7e
+  await rejects(() => str(0x1a, 0x1f), /VisibleString alphabet/);
+  await rejects(() => str(0x1a, 0x7f), /VisibleString alphabet/);
   assert.equal(str(0x0c, 0xc3, 0xa9), 'é'); // UTF-8
   await rejects(() => str(0x0c, 0xc3), /invalid UTF-8/);
   assert.equal(str(0x14, 0xe9), 'é'); // Teletex read as Latin-1
@@ -203,4 +219,7 @@ test('string types enforce their alphabets', async () => {
   await rejects(() => str(0x1e, 0x00), /odd-length BMPString/);
   await rejects(() => str(0x1e, 0xd8, 0x00), /surrogate/);
   await rejects(() => str(0x04, 0x41), /unsupported string type/);
+  // Constructed or non-universal tags must be rejected by readString.
+  await rejects(() => str(0x2c, 0x0c, 0x01, 0x41), /primitive universal string/);
+  await rejects(() => str(0x8c, 0x41), /primitive universal string/);
 });

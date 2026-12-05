@@ -4,20 +4,37 @@ export namespace mlkem768 {
     export { SK_B as secretKeyBytes };
     export { CT_B as cipherTextBytes };
     export let sharedSecretBytes: number;
-    /** keygen(seed?) — seed is d||z (64 bytes) for ML-KEM.KeyGen_internal; omitted = fresh CSPRNG */
-    export function keygen(seed: any): {
-        publicKey: Uint8Array<ArrayBuffer>;
-        secretKey: Uint8Array<ArrayBuffer>;
+    /**
+     * keygen(seed?) — seed is d||z (64 bytes) for ML-KEM.KeyGen_internal; omitted = fresh CSPRNG
+     * @param {Uint8Array} [seed]
+     * @returns {{ publicKey: Uint8Array, secretKey: Uint8Array }}
+     */
+    export function keygen(seed?: Uint8Array): {
+        publicKey: Uint8Array;
+        secretKey: Uint8Array;
     };
-    /** encapsulate(publicKey, msg?) — msg is m (32 bytes) for ML-KEM.Encaps_internal */
-    export function encapsulate(publicKey: any, msg: any): {
-        cipherText: Uint8Array<ArrayBuffer>;
-        sharedSecret: Uint8Array<ArrayBuffer>;
+    /**
+     * encapsulate(publicKey, msg?) — msg is m (32 bytes) for ML-KEM.Encaps_internal
+     * @param {Uint8Array} publicKey
+     * @param {Uint8Array} [msg]
+     * @returns {{ cipherText: Uint8Array, sharedSecret: Uint8Array }}
+     */
+    export function encapsulate(publicKey: Uint8Array, msg?: Uint8Array): {
+        cipherText: Uint8Array;
+        sharedSecret: Uint8Array;
     };
-    /** decapsulate(cipherText, secretKey) -> sharedSecret (implicit rejection per FIPS 203) */
-    export function decapsulate(cipherText: any, secretKey: any): Uint8Array<ArrayBuffer>;
+    /**
+     * decapsulate(cipherText, secretKey) -> sharedSecret (implicit rejection per FIPS 203)
+     * @param {Uint8Array} cipherText
+     * @param {Uint8Array} secretKey
+     * @returns {Uint8Array}
+     */
+    export function decapsulate(cipherText: Uint8Array, secretKey: Uint8Array): Uint8Array;
 }
-declare const PK_B: any;
-declare const SK_B: any;
-declare const CT_B: any;
+/** @type {number} */
+declare const PK_B: number;
+/** @type {number} */
+declare const SK_B: number;
+/** @type {number} */
+declare const CT_B: number;
 export {};

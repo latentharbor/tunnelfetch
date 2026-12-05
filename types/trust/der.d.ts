@@ -1,7 +1,5 @@
 /**
- * One decoded tag-length-value element, as byte ranges into the ORIGINAL buffer. Every reader
- * in the trust layer passes these around instead of slices precisely so that signature checks
- * always run over the peer's own bytes.
+ * One decoded tag-length-value element, as byte ranges into the original buffer.
  * @typedef {object} Tlv
  * @property {number} cls tag class, per {@link CLS}
  * @property {boolean} constructed
@@ -26,22 +24,18 @@ export function tagName(cls: number, tag: number): string;
  */
 export function parseError(offset: number, message: string): CertificateError;
 /**
- * Read one TLV starting at `offset`. Returns byte ranges only — content is always a subarray of
- * the caller's original buffer, never a copy, so signatures can be verified over the same bytes
- * the peer sent.
- *
+ * Read one TLV starting at `offset` as byte ranges into `bytes`.
  * @param {Uint8Array} bytes
  * @param {number} offset
  * @returns {Tlv}
  */
 export function readTlv(bytes: Uint8Array, offset: number): Tlv;
 /**
- * Assert a TLV has the given shape, with an error naming expected vs got at the offset.
+ * Assert a TLV has the given shape, throwing a descriptive DER error on mismatch.
  * @param {Tlv} tlv
- * @param {{ cls?: number, tag: number, constructed?: boolean }} shape omitted `constructed`
- *   accepts either form
+ * @param {{ cls?: number, tag: number, constructed?: boolean }} shape
  * @param {string} what
- * @returns {Tlv} the same tlv, for chaining into a reader
+ * @returns {Tlv}
  */
 export function expectTlv(tlv: Tlv, { cls, tag, constructed }: {
     cls?: number;
@@ -57,9 +51,7 @@ export function expectTlv(tlv: Tlv, { cls, tag, constructed }: {
  */
 export function readSequence(bytes: Uint8Array, offset: number, what?: string): Tlv;
 /**
- * Parse the content of a constructed element into its immediate children, requiring them to fill
- * the content exactly. Trailing bytes inside a container are as suspicious as trailing bytes
- * after the certificate.
+ * Parse the immediate children of a constructed element, requiring them to fill it exactly.
  * @param {Uint8Array} bytes
  * @param {Tlv} tlv
  * @param {string} [what]
@@ -74,14 +66,40 @@ export function children(bytes: Uint8Array, tlv: Tlv, what?: string): Tlv[];
  */
 export function readAll(bytes: Uint8Array, what?: string): Tlv;
 /**
- * INTEGER: returns the raw big-endian content and, when it fits a safe JS number, the value.
- * DER minimality: the first nine bits must not be all-zero or all-one, else a shorter encoding
- * exists. Laxness here would let two different byte strings claim the same serial number.
+ * Read a single top-level constructed SEQUENCE and reject trailing bytes.
+ * @param {Uint8Array} bytes
+ * @param {string} [what]
+ * @returns {Tlv}
+ */
+export function readAllSequence(bytes: Uint8Array, what?: string): Tlv;
+/**
+ * Unwrap an EXPLICIT context-tagged wrapper: requires constructed and exactly one inner TLV.
+ * @param {Uint8Array} bytes
+ * @param {Tlv} wrap
+ * @param {string} what
+ * @returns {Tlv}
+ */
+export function readExplicit(bytes: Uint8Array, wrap: Tlv, what: string): Tlv;
+/**
+ * Read an EXPLICIT-wrapped `SEQUENCE OF Extension`, rejecting empty lists, explicit
+ * `critical FALSE`, and duplicate OIDs.
+ * @param {Uint8Array} bytes
+ * @param {Tlv} wrapper
+ * @param {string} [what]
+ * @returns {Array<{ oid: string, critical: boolean, valueBytes: Uint8Array, tlv: Tlv }>}
+ */
+export function readExtensions(bytes: Uint8Array, wrapper: Tlv, what?: string): Array<{
+    oid: string;
+    critical: boolean;
+    valueBytes: Uint8Array;
+    tlv: Tlv;
+}>;
+/**
+ * INTEGER: enforces DER minimality; `value` is null when negative or wider than safe JS integers.
  * @param {Uint8Array} bytes
  * @param {Tlv} tlv
  * @param {string} [what]
- * @returns {{ bytes: Uint8Array, value: number | null, negative: boolean }} `value` is null
- *   when the magnitude does not fit a safe number (serials routinely do not)
+ * @returns {{ bytes: Uint8Array, value: number | null, negative: boolean }}
  */
 export function readInteger(bytes: Uint8Array, tlv: Tlv, what?: string): {
     bytes: Uint8Array;
@@ -89,18 +107,15 @@ export function readInteger(bytes: Uint8Array, tlv: Tlv, what?: string): {
     negative: boolean;
 };
 /**
- * OBJECT IDENTIFIER to dotted string. Sub-identifiers are base-128 and must be minimal: a leading
- * 0x80 continuation byte is a second spelling of the same OID, and two spellings of one identity
- * is how "unknown critical extension" checks get bypassed.
+ * OBJECT IDENTIFIER to dotted string. Rejects non-minimal base-128 sub-identifiers and overflows.
  * @param {Uint8Array} bytes
  * @param {Tlv} tlv
  * @param {string} [what]
- * @returns {string} dotted form, e.g. '2.5.29.15'
+ * @returns {string}
  */
 export function readOid(bytes: Uint8Array, tlv: Tlv, what?: string): string;
 /**
- * BIT STRING: unused-bit count + payload. DER additionally requires the unused bits themselves to
- * be zero — a nonzero padding bit is another two-spellings ambiguity.
+ * BIT STRING: unused-bit count + payload, enforcing zero padding bits.
  * @param {Uint8Array} bytes
  * @param {Tlv} tlv
  * @param {string} [what]
@@ -111,7 +126,7 @@ export function readBitString(bytes: Uint8Array, tlv: Tlv, what?: string): {
     bytes: Uint8Array;
 };
 /**
- * BOOLEAN. DER: content is exactly one byte, 0x00 or 0xff.
+ * BOOLEAN. DER requires exactly 0x00 or 0xff.
  * @param {Uint8Array} bytes
  * @param {Tlv} tlv
  * @param {string} [what]
@@ -119,9 +134,7 @@ export function readBitString(bytes: Uint8Array, tlv: Tlv, what?: string): {
  */
 export function readBoolean(bytes: Uint8Array, tlv: Tlv, what?: string): boolean;
 /**
- * UTCTime, RFC 5280 profile: exactly YYMMDDHHMMSSZ. Seconds are mandatory, the zone is mandatory
- * and must be Z, and fractional seconds do not exist in this profile. The two-digit year pivots
- * at 50: 50..99 map to 19xx, 00..49 to 20xx (RFC 5280 s4.1.2.5.1).
+ * UTCTime (RFC 5280 s4.1.2.5.1): YYMMDDHHMMSSZ, pivot at 50.
  * @param {Uint8Array} bytes
  * @param {Tlv} tlv
  * @param {string} [what]
@@ -129,8 +142,7 @@ export function readBoolean(bytes: Uint8Array, tlv: Tlv, what?: string): boolean
  */
 export function readUtcTime(bytes: Uint8Array, tlv: Tlv, what?: string): number;
 /**
- * GeneralizedTime, RFC 5280 profile: exactly YYYYMMDDHHMMSSZ. Fractional seconds are explicitly
- * forbidden by RFC 5280 s4.1.2.5.2, and allowing them would give one instant many encodings.
+ * GeneralizedTime (RFC 5280 s4.1.2.5.2): YYYYMMDDHHMMSSZ, no fractional seconds.
  * @param {Uint8Array} bytes
  * @param {Tlv} tlv
  * @param {string} [what]
@@ -138,7 +150,7 @@ export function readUtcTime(bytes: Uint8Array, tlv: Tlv, what?: string): number;
  */
 export function readGeneralizedTime(bytes: Uint8Array, tlv: Tlv, what?: string): number;
 /**
- * Either time type, as used by Validity and by name-constraint-free consumers.
+ * Either UTCTime or GeneralizedTime.
  * @param {Uint8Array} bytes
  * @param {Tlv} tlv
  * @param {string} [what]
@@ -146,11 +158,7 @@ export function readGeneralizedTime(bytes: Uint8Array, tlv: Tlv, what?: string):
  */
 export function readTime(bytes: Uint8Array, tlv: Tlv, what?: string): number;
 /**
- * Directory string types. Each type's alphabet is enforced — a PrintableString smuggling bytes
- * outside its charset is two parsers disagreeing about one name.
- *
- * TeletexString is decoded as Latin-1: its real charset (T.61) is a negotiation-dependent mess
- * that no CA has honoured in decades, and Latin-1 is the universal de-facto reading.
+ * Decode a primitive universal ASN.1 string, enforcing each type's alphabet.
  * @param {Uint8Array} bytes
  * @param {Tlv} tlv
  * @param {string} [what]
@@ -158,20 +166,11 @@ export function readTime(bytes: Uint8Array, tlv: Tlv, what?: string): number;
  */
 export function readString(bytes: Uint8Array, tlv: Tlv, what?: string): string;
 /**
- * ECDSA-Sig-Value (SEQUENCE of two INTEGERs) to the fixed-width r||s form WebCrypto verifies.
- *
- * This lives here, once, because both users of it are checking signatures: the certificate path
- * builder and the TLS CertificateVerify. TLS transmits ECDSA signatures in DER while WebCrypto
- * accepts only the P1363 concatenation, and a round-trip test that signs and verifies with
- * WebCrypto agrees with itself while failing against every real server — so this conversion is
- * exactly the sort of thing that must have one implementation and not two.
- *
- * Any malformation is an invalid signature; there is no "close enough" for signature bytes.
- *
+ * Convert DER ECDSA-Sig-Value (`SEQUENCE { r, s }`) to fixed-width `r||s` for WebCrypto.
  * @param {Uint8Array} sig DER ECDSA-Sig-Value
  * @param {number} orderLen byte width of the curve order (32 / 48 / 66)
- * @param {(why: string) => Error} onInvalid builds the caller's own error type
- * @returns {Uint8Array} r||s, each half left-padded to orderLen
+ * @param {(why: string) => Error} onInvalid error factory for the calling layer
+ * @returns {Uint8Array}
  */
 export function ecdsaDerToRaw(sig: Uint8Array, orderLen: number, onInvalid: (why: string) => Error): Uint8Array;
 export namespace TAG {
@@ -207,9 +206,7 @@ export const content: (bytes: Uint8Array, tlv: Tlv) => Uint8Array;
 /** @type {(bytes: Uint8Array, tlv: Tlv) => Uint8Array} */
 export const element: (bytes: Uint8Array, tlv: Tlv) => Uint8Array;
 /**
- * One decoded tag-length-value element, as byte ranges into the ORIGINAL buffer. Every reader
- * in the trust layer passes these around instead of slices precisely so that signature checks
- * always run over the peer's own bytes.
+ * One decoded tag-length-value element, as byte ranges into the original buffer.
  */
 export type Tlv = {
     /**

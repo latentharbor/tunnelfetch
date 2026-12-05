@@ -12,7 +12,9 @@
 // grants exactly nothing. It exists so the replay is deterministic without calling
 // getRandomValues/generateKey, which the target runtime forbids at module (global) scope.
 
-const B = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+import { fromBase64 } from './util/bytes.js';
+
+const B = (s) => fromBase64(s);
 
 export const WARMUP_HOSTNAME = "warmup.invalid";
 export const WARMUP_NOW = 1893456000000; // fixed epoch ms inside the chain's validity window

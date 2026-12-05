@@ -1,28 +1,14 @@
-// HTTP CONNECT tunnelling (RFC 9110 s9.3.6; wire syntax RFC 9112).
-//
-// Two details here are not theory — they were measured against a live proxy while building this:
-//
-//   * The reply may be `HTTP/1.0 200 OK` even though we sent an HTTP/1.1 request. Matching on the
-//     version or the reason phrase would break against real deployments; only the status code is
-//     meaningful, and any 2xx opens the tunnel.
-//   * The reply header block can be as short as 19 bytes and the server may put tunnel payload in
-//     the SAME read as the terminating CRLFCRLF. Those bytes belong to the peer, not to us. Losing
-//     them silently truncates the first TLS record, which surfaces much later as an inexplicable
-//     handshake failure, so the reader that consumed the header block is handed on intact rather
-//     than being discarded.
+// HTTP CONNECT tunnelling (RFC 9110 §9.3.6; wire syntax RFC 9112).
 
-import { ProxyError, LimitError, codes } from '../errors.js';
-import { ByteReader, ByteWriter, latin1, utf8 } from '../util/bytes.js';
-import { tunnelReadable } from './tunnel.js';
+import { ConfigError, LimitError, ProxyError, codes } from '../errors.js';
+import { ByteReader, ByteWriter, latin1, quietClose, utf8 } from '../util/bytes.js';
+import { FIELD_VALUE_RE } from '../http1/grammar.js';
+import { dialSocket, raceAbort, tunnelFrom, validateTarget } from './tunnel.js';
 
 const CRLFCRLF = utf8('\r\n\r\n');
 const MAX_REPLY_HEADER = 32 * 1024;
 
-/**
- * The tunnel a proxy module hands back: the byte duplex plus the underlying socket, kept so a
- * caller that must tear down the transport can reach past the wrapping streams.
- * @typedef {import('./index.js').Duplex & { socket: import('./index.js').Duplex }} ProxyTunnel
- */
+/** @typedef {import('./index.js').Duplex & { socket: import('./index.js').Duplex }} ProxyTunnel */
 
 /**
  * @typedef {object} HttpConnectOptions
@@ -33,108 +19,114 @@ const MAX_REPLY_HEADER = 32 * 1024;
  * @property {{ maxProxyReplyBytes?: number }} [limits] CONNECT reply head cap, default 32768
  */
 
-/** RFC 7617: credentials are UTF-8 before base64, and btoa only accepts code units below 256. */
+/** @private */
 function basicCredentials(username, password) {
-  const raw = utf8(`${username}:${password ?? ''}`);
-  return btoa(latin1(raw));
+  if (username.includes(':')) {
+    throw new ConfigError(
+      codes.CONFIG_INVALID,
+      'HTTP Basic proxy username must not contain ":" (RFC 7617)',
+    );
+  }
+  return btoa(latin1(utf8(`${username}:${password ?? ''}`)));
 }
 
-/** IPv6 literals must be bracketed in an authority, or the port cannot be told from the address. */
+/** @private */
 function authority(hostname, port) {
   return hostname.includes(':') ? `[${hostname}]:${port}` : `${hostname}:${port}`;
 }
 
 /**
- * Establish a CONNECT tunnel through an http/https proxy. Resolves with the tunnel duplex;
- * every refusal (non-2xx, 407 with or without credentials, malformed reply) throws a
- * ProxyError naming what the proxy answered.
- *
+ * Establish a CONNECT tunnel through an http/https proxy.
  * @param {HttpConnectOptions} args
  * @returns {Promise<ProxyTunnel>}
  */
 export async function openHttpConnect({ proxy, target, connect, signal, limits = {} }) {
-  signal?.throwIfAborted?.();
+  validateTarget(target);
+  const requestText = buildConnectRequest(proxy, target);
   const overTls = proxy.protocol === 'https';
   const where = `${proxy.hostname}:${proxy.port}`;
 
-  let socket;
-  try {
-    socket = connect(
-      { hostname: proxy.hostname, port: proxy.port },
-      // For an https proxy the runtime does TLS to the proxy itself. That is the one hop where
-      // the platform's certificate check asks the right question: the identity it verifies is the
-      // hostname handed to connect(), which here IS the proxy. (It follows that an https proxy
-      // addressed by bare IP will fail that check, since public certificates carry no IP SAN.)
-      { secureTransport: overTls ? 'on' : 'starttls', allowHalfOpen: false },
-    );
-  } catch (cause) {
-    throw new ProxyError(
-      codes.PROXY_UNREACHABLE,
-      `could not open a socket to proxy ${where}: ${cause?.message ?? cause}`,
-      { proxy: where },
-    );
-  }
+  const socket = await dialSocket({
+    hostname: proxy.hostname,
+    port: proxy.port,
+    connect,
+    secureTransport: overTls ? 'on' : 'off',
+    signal,
+    label: `proxy ${where}`,
+    detail: { proxy: where },
+  });
 
   let reader;
   let writer;
-  try {
-    if (socket.opened) await socket.opened;
-
-    writer = new ByteWriter(socket.writable);
-    await writer.write(utf8(buildConnectRequest(proxy, target)));
-    writer.releaseLock();
-
-    reader = new ByteReader(socket.readable);
-    const max = limits.maxProxyReplyBytes ?? MAX_REPLY_HEADER;
-    let block;
-    try {
-      block = await reader.readUntil(CRLFCRLF, max, 'proxy CONNECT reply');
-    } catch (cause) {
-      if (cause instanceof LimitError) throw cause;
-      throw new ProxyError(
-        codes.PROXY_PROTOCOL,
-        `proxy ${where} closed or misbehaved before completing its CONNECT reply: ${cause?.message ?? cause}`,
-        { proxy: where },
-      );
-    }
-    const reply = parseReply(latin1(block), where);
-
-    if (reply.status < 200 || reply.status > 299) {
-      throw replyError(reply, proxy, target, where);
-    }
-    // Anything the proxy sent after the blank line is already tunnel payload. It stays buffered in
-    // `reader`, which becomes the tunnel's read side, so it cannot be dropped.
-    return tunnelFrom(socket, reader);
-  } catch (err) {
+  const cleanup = async (err) => {
     try {
       writer?.releaseLock();
       await reader?.cancel(err);
-      await socket.close?.();
     } catch {
-      /* the socket may already be unusable; the original error is what matters */
+      /* ignore */
     }
+    await quietClose(socket);
+  };
+
+  try {
+    return await raceAbort(
+      signal,
+      (reason) => {
+        void cleanup(reason);
+      },
+      async () => {
+        writer = new ByteWriter(socket.writable);
+        await writer.write(utf8(requestText));
+        writer.releaseLock();
+        writer = null;
+
+        reader = new ByteReader(socket.readable);
+        const max = limits.maxProxyReplyBytes ?? MAX_REPLY_HEADER;
+        let block;
+        try {
+          block = await reader.readUntil(CRLFCRLF, max, 'proxy CONNECT reply');
+        } catch (cause) {
+          if (cause instanceof LimitError) throw cause;
+          throw new ProxyError(
+            codes.PROXY_PROTOCOL,
+            `proxy ${where} closed or misbehaved before completing its CONNECT reply: ${cause?.message ?? cause}`,
+            { proxy: where },
+          );
+        }
+        const reply = parseReply(latin1(block), where);
+        if (reply.status < 200 || reply.status > 299) {
+          throw replyError(reply, proxy, target, where);
+        }
+        return tunnelFrom(socket, reader);
+      },
+    );
+  } catch (err) {
+    await cleanup(err);
     throw err;
   }
 }
 
+/** @private */
 function buildConnectRequest(proxy, target) {
   const host = authority(target.hostname, target.port);
   const lines = [`CONNECT ${host} HTTP/1.1`, `Host: ${host}`];
   if (proxy.username) {
     lines.push(`Proxy-Authorization: Basic ${basicCredentials(proxy.username, proxy.password)}`);
   }
-  // `Proxy-Connection` is a pre-standard hop header that never made it into a spec, and clients
-  // disagree about it: some send `keep-alive`, some send `close`, some omit it. The proxy sees this
-  // even though the origin never does, so for anyone matching a client's behaviour AT THE PROXY it
-  // is part of the fingerprint. `keep-alive` stays the default — it avoids a class of proxy that
-  // closes the tunnel after one request — but it is no longer fixed.
-  //
-  // `null` omits the header entirely, which is not the same as sending `close`.
   const pc = proxy.proxyConnection === undefined ? 'keep-alive' : proxy.proxyConnection;
-  if (pc !== null) lines.push(`Proxy-Connection: ${pc}`);
+  if (pc !== null) {
+    if (typeof pc !== 'string' || !FIELD_VALUE_RE.test(pc)) {
+      throw new ConfigError(
+        codes.CONFIG_INVALID,
+        'proxyConnection must be a valid HTTP field value with no control bytes',
+      );
+    }
+    lines.push(`Proxy-Connection: ${pc}`);
+  }
   return `${lines.join('\r\n')}\r\n\r\n`;
 }
 
+/** @private */
 function parseReply(text, where) {
   const [statusLine, ...headerLines] = text.split('\r\n');
   const m = /^HTTP\/(\d)\.(\d) (\d{3})(?: (.*))?$/.exec(statusLine ?? '');
@@ -151,7 +143,7 @@ function parseReply(text, where) {
   for (const line of headerLines) {
     if (line === '') break;
     const i = line.indexOf(':');
-    if (i <= 0) continue; // a malformed header in an otherwise valid reply is not worth failing on
+    if (i <= 0) continue;
     headers.set(line.slice(0, i).toLowerCase().trim(), line.slice(i + 1).trim());
   }
   return {
@@ -163,12 +155,11 @@ function parseReply(text, where) {
   };
 }
 
+/** @private */
 function replyError(reply, proxy, target, where) {
   const to = authority(target.hostname, target.port);
   if (reply.status === 407) {
     const challenge = reply.headers.get('proxy-authenticate') ?? '(none sent)';
-    // Naming the scheme the proxy asked for is the whole value of this error: "auth failed" does
-    // not tell anyone whether they typed the password wrong or the proxy wants Digest/NTLM.
     return proxy.username
       ? new ProxyError(
           codes.PROXY_AUTH_FAILED,
@@ -187,18 +178,4 @@ function replyError(reply, proxy, target, where) {
     `proxy ${where} refused CONNECT to ${to}: ${reply.status} ${reply.reason}`.trimEnd(),
     { proxy: where, target: to, status: reply.status, reason: reply.reason },
   );
-}
-
-/**
- * Wrap the still-buffered reader as the tunnel's readable so bytes that arrived alongside the
- * CONNECT reply are delivered first, in order.
- */
-function tunnelFrom(socket, reader) {
-  return {
-    readable: tunnelReadable(socket, reader),
-    writable: socket.writable,
-    opened: socket.opened,
-    close: () => socket.close?.(),
-    socket,
-  };
 }

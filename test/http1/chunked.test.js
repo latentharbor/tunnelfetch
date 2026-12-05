@@ -184,6 +184,12 @@ describe('decodeChunked: malformed framing', () => {
       codes.LIMIT_BODY,
     );
   });
+
+  test('control bytes in chunk extensions are rejected', async () => {
+    for (const ext of ['a\x00b', 'a\x01b', 'a\x7fb']) {
+      await rejects(`5;${ext}\r\nhello\r\n0\r\n\r\n`, codes.HTTP_CHUNK, /chunk size/);
+    }
+  });
 });
 
 describe('decodeChunked: truncation', () => {

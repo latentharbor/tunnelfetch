@@ -1,20 +1,7 @@
-// HPACK Huffman coding (RFC 7541 s5.2 and Appendix B).
-//
-// The code table is the RFC's verbatim — 256 symbols plus EOS at index 256 — and the decoder is
-// deliberately the paranoid kind, because a Huffman string is attacker-controlled input inside a
-// header block. RFC 7541 s5.2 names three decoding errors and this decoder raises every one:
-//
-//   * a decoded EOS symbol (256) is illegal in a string literal,
-//   * padding longer than 7 bits is illegal (that many bits could have started another symbol),
-//   * padding that is not the most-significant bits of EOS — i.e. not all ones — is illegal.
-//
-// A decoder that shrugged any of those off would let two peers disagree on what a header said,
-// which in HPACK is the same class of ambiguity that request smuggling is in HTTP/1.1.
+// HPACK Huffman coding (RFC 7541 §5.2, Appendix B).
 
 import { Http2Error, codes } from '../errors.js';
 
-// RFC 7541 Appendix B. HUFFMAN_CODE[sym] is the code right-aligned in an integer of HUFFMAN_LEN[sym]
-// bits; index 256 is EOS. Every code fits in 30 bits, so plain numbers suffice (no BigInt).
 const HUFFMAN_CODE = [
   0x1ff8, 0x7fffd8, 0xfffffe2, 0xfffffe3, 0xfffffe4, 0xfffffe5, 0xfffffe6, 0xfffffe7,
   0xfffffe8, 0xffffea, 0x3ffffffc, 0xfffffe9, 0xfffffea, 0x3ffffffd, 0xfffffeb, 0xfffffec,
@@ -72,132 +59,245 @@ const HUFFMAN_LEN = [
 ];
 
 const EOS = 256;
+const DFA_SYM = 0x100;
+const DFA_EOS = 0x200;
+const EMPTY = new Uint8Array(0);
 
-/**
- * Bit trie, flat so decoding allocates nothing. Two child arrays index into themselves; a
- * non-negative `sym[node]` marks a leaf. Built once from the code table at module load.
- */
-const trie = buildTrie();
+// 4-bit nibble DFA over the 256 internal trie nodes. Shortest code is 5 bits, so one nibble
+// emits at most one symbol. Entry layout: (sym << 16) | flags | nextState.
+const { dfa, stateEnd, stateDepth } = buildDfa();
 
-function buildTrie() {
-  const left = [-1]; // child on bit 0
-  const right = [-1]; // child on bit 1
-  const sym = [-1];
+/** @private */
+function buildDfa() {
+  const left = new Int32Array(256);
+  const right = new Int32Array(256);
+  const depth = new Uint8Array(256);
+  const allOnes = new Uint8Array(256);
+  allOnes[0] = 1;
   let next = 1;
+
   for (let s = 0; s < HUFFMAN_CODE.length; s++) {
     const code = HUFFMAN_CODE[s];
     const len = HUFFMAN_LEN[s];
     let node = 0;
-    for (let i = len - 1; i >= 0; i--) {
+    for (let i = len - 1; i >= 1; i--) {
       const bit = (code >>> i) & 1;
       const arr = bit ? right : left;
-      if (arr[node] === -1) {
-        arr[node] = next;
-        left[next] = -1;
-        right[next] = -1;
-        sym[next] = -1;
-        next++;
+      let child = arr[node];
+      if (child === 0) {
+        child = next++;
+        arr[node] = child;
+        depth[child] = depth[node] + 1;
+        allOnes[child] = allOnes[node] & bit;
       }
-      node = arr[node];
+      node = child;
     }
-    sym[node] = s;
+    const lastBit = code & 1;
+    if (lastBit) right[node] = -(s + 1);
+    else left[node] = -(s + 1);
   }
-  return { left, right, sym };
+
+  // End-of-stream padding status: 0 = valid, 1 = >7 bits, 2 = non-one bit in padding.
+  const endStatus = new Uint8Array(next);
+  for (let st = 1; st < next; st++) {
+    if (depth[st] > 7) endStatus[st] = 1;
+    else if (!allOnes[st]) endStatus[st] = 2;
+  }
+
+  const table = new Int32Array(next * 16);
+  for (let st = 0; st < next; st++) {
+    const base = st << 4;
+    for (let nib = 0; nib < 16; nib++) {
+      let cur = st;
+      let emitted = -1;
+      let err = false;
+      for (let b = 3; b >= 0; b--) {
+        const child = (nib >>> b) & 1 ? right[cur] : left[cur];
+        if (child < 0) {
+          const sym = -(child + 1);
+          if (sym === EOS) {
+            err = true;
+            break;
+          }
+          emitted = sym;
+          cur = 0;
+        } else {
+          cur = child;
+        }
+      }
+      table[base | nib] = err
+        ? DFA_EOS
+        : cur | (emitted >= 0 ? DFA_SYM | (emitted << 16) : 0);
+    }
+  }
+  return { dfa: table, stateEnd: endStatus, stateDepth: depth };
 }
 
 /**
- * The number of bytes `bytes` would occupy Huffman-encoded, so a caller can choose the shorter
- * of literal and Huffman exactly the way nghttp2 does (this is what makes curl leave the accept
- * value un-encoded when its Huffman form is not shorter).
+ * Exact byte length of `bytes` when Huffman-encoded.
  * @param {Uint8Array} bytes
  * @returns {number}
  */
 export function huffmanEncodedLength(bytes) {
   let bits = 0;
   for (let i = 0; i < bytes.length; i++) bits += HUFFMAN_LEN[bytes[i]];
-  return (bits + 7) >> 3;
+  return (bits + 7) >>> 3;
 }
 
 /**
- * Huffman-encode octets, padding the final byte with the most-significant bits of EOS (all ones)
- * per RFC 7541 s5.2.
+ * Write Huffman-encoded `bytes` directly into `out` at `offset`, returning the new offset.
+ * Uses pure 32-bit integer bit ops (no floating-point pow/floor).
  * @param {Uint8Array} bytes
- * @returns {Uint8Array}
+ * @param {Uint8Array} out
+ * @param {number} offset
+ * @returns {number}
  */
-export function huffmanEncode(bytes) {
-  const out = new Uint8Array(huffmanEncodedLength(bytes));
-  let o = 0;
-  // Bit accumulator holding `nbits` pending bits (nbits stays < 8 between symbols, so the widest
-  // intermediate is < 8 + 30 = 38 bits — comfortably inside a double, no 32-bit shift, no BigInt).
+export function huffmanEncodeInto(bytes, out, offset) {
+  let o = offset;
   let acc = 0;
   let nbits = 0;
   for (let i = 0; i < bytes.length; i++) {
     const sym = bytes[i];
-    acc = acc * 2 ** HUFFMAN_LEN[sym] + HUFFMAN_CODE[sym];
-    nbits += HUFFMAN_LEN[sym];
-    while (nbits >= 8) {
-      nbits -= 8;
-      out[o++] = Math.floor(acc / 2 ** nbits) & 0xff;
-      acc %= 2 ** nbits; // drop the bits just emitted so acc always holds exactly `nbits` bits
+    const code = HUFFMAN_CODE[sym];
+    const len = HUFFMAN_LEN[sym];
+    if (len <= 24) {
+      acc = (acc << len) | code;
+      nbits += len;
+      while (nbits >= 8) {
+        nbits -= 8;
+        out[o++] = (acc >>> nbits) & 0xff;
+      }
+      acc &= (1 << nbits) - 1;
+    } else {
+      // Split 25..30-bit codes into (len - 16) high bits and 16 low bits so nbits + part <= 31.
+      const hiLen = len - 16;
+      acc = (acc << hiLen) | (code >>> 16);
+      nbits += hiLen;
+      while (nbits >= 8) {
+        nbits -= 8;
+        out[o++] = (acc >>> nbits) & 0xff;
+      }
+      acc = ((acc & ((1 << nbits) - 1)) << 16) | (code & 0xffff);
+      nbits += 16;
+      while (nbits >= 8) {
+        nbits -= 8;
+        out[o++] = (acc >>> nbits) & 0xff;
+      }
+      acc &= (1 << nbits) - 1;
     }
   }
   if (nbits > 0) {
-    // Pad the last byte with EOS's leading bits, which are all ones (RFC 7541 s5.2).
     const pad = 8 - nbits;
-    out[o++] = (acc * 2 ** pad + (2 ** pad - 1)) & 0xff;
+    out[o++] = ((acc << pad) | ((1 << pad) - 1)) & 0xff;
   }
-  return out;
+  return o;
 }
 
 /**
- * Huffman-decode octets, failing closed on every error RFC 7541 s5.2 names.
+ * Single-pass Huffman encoder using integer bit ops, padding the final byte with EOS (all ones).
+ * @param {Uint8Array} bytes
+ * @returns {Uint8Array}
+ */
+export function huffmanEncode(bytes) {
+  const len = bytes.length;
+  if (len === 0) return EMPTY;
+  let out = new Uint8Array(Math.max(16, len + 4));
+  let o = 0;
+  let acc = 0;
+  let nbits = 0;
+  for (let i = 0; i < len; i++) {
+    if (o + 4 > out.length) {
+      const next = new Uint8Array(out.length * 2);
+      next.set(out);
+      out = next;
+    }
+    const sym = bytes[i];
+    const code = HUFFMAN_CODE[sym];
+    const clen = HUFFMAN_LEN[sym];
+    if (clen <= 24) {
+      acc = (acc << clen) | code;
+      nbits += clen;
+      while (nbits >= 8) {
+        nbits -= 8;
+        out[o++] = (acc >>> nbits) & 0xff;
+      }
+      acc &= (1 << nbits) - 1;
+    } else {
+      const hiLen = clen - 16;
+      acc = (acc << hiLen) | (code >>> 16);
+      nbits += hiLen;
+      while (nbits >= 8) {
+        nbits -= 8;
+        out[o++] = (acc >>> nbits) & 0xff;
+      }
+      acc = ((acc & ((1 << nbits) - 1)) << 16) | (code & 0xffff);
+      nbits += 16;
+      while (nbits >= 8) {
+        nbits -= 8;
+        out[o++] = (acc >>> nbits) & 0xff;
+      }
+      acc &= (1 << nbits) - 1;
+    }
+  }
+  if (nbits > 0) {
+    if (o >= out.length) {
+      const next = new Uint8Array(o + 1);
+      next.set(out);
+      out = next;
+    }
+    const pad = 8 - nbits;
+    out[o++] = ((acc << pad) | ((1 << pad) - 1)) & 0xff;
+  }
+  return o === out.length ? out : out.subarray(0, o);
+}
+
+/**
+ * Huffman-decode octets via 4-bit nibble DFA, failing closed on EOS and invalid padding.
  * @param {Uint8Array} bytes
  * @returns {Uint8Array}
  */
 export function huffmanDecode(bytes) {
-  const { left, right, sym } = trie;
-  const out = [];
-  let node = 0;
-  let depth = 0; // bits consumed in the current, still-incomplete symbol
-  let allOnes = true; // whether every bit of the current partial symbol has been 1
-  for (let i = 0; i < bytes.length; i++) {
+  const len = bytes.length;
+  if (len === 0) return EMPTY;
+  // Minimum code length is 5 bits, so floor(8 * len / 5) is a strict upper bound on output length.
+  const out = new Uint8Array(((len * 8) / 5) | 0);
+  let o = 0;
+  let st = 0;
+  for (let i = 0; i < len; i++) {
     const byte = bytes[i];
-    for (let b = 7; b >= 0; b--) {
-      const bit = (byte >>> b) & 1;
-      node = bit ? right[node] : left[node];
-      depth++;
-      if (bit === 0) allOnes = false;
-      // The trie is a full prefix code, so a walk can never fall off it; node is always valid.
-      const s = sym[node];
-      if (s !== -1) {
-        if (s === EOS) {
-          throw new Http2Error(
-            codes.HTTP2_COMPRESSION,
-            'Huffman string contains the EOS symbol, which RFC 7541 s5.2 forbids in a literal',
-          );
-        }
-        out.push(s);
-        node = 0;
-        depth = 0;
-        allOnes = true;
-      }
-    }
-  }
-  if (depth > 0) {
-    // Whatever is left must be valid padding: at most 7 bits, and all ones (the EOS prefix).
-    if (depth > 7) {
+    let e = dfa[(st << 4) | (byte >>> 4)];
+    if (e & DFA_EOS) {
       throw new Http2Error(
         codes.HTTP2_COMPRESSION,
-        `Huffman padding is ${depth} bits, over the 7-bit maximum RFC 7541 s5.2 allows`,
-        { padBits: depth },
+        'Huffman string contains the EOS symbol, which RFC 7541 s5.2 forbids in a literal',
       );
     }
-    if (!allOnes) {
+    if (e & DFA_SYM) out[o++] = e >>> 16;
+    st = e & 0xff;
+
+    e = dfa[(st << 4) | (byte & 0x0f)];
+    if (e & DFA_EOS) {
       throw new Http2Error(
         codes.HTTP2_COMPRESSION,
-        'Huffman padding is not the most-significant bits of EOS (a non-one bit appears in it)',
+        'Huffman string contains the EOS symbol, which RFC 7541 s5.2 forbids in a literal',
       );
     }
+    if (e & DFA_SYM) out[o++] = e >>> 16;
+    st = e & 0xff;
   }
-  return Uint8Array.from(out);
+  const end = stateEnd[st];
+  if (end === 1) {
+    throw new Http2Error(
+      codes.HTTP2_COMPRESSION,
+      `Huffman padding is ${stateDepth[st]} bits, over the 7-bit maximum RFC 7541 s5.2 allows`,
+      { padBits: stateDepth[st] },
+    );
+  }
+  if (end === 2) {
+    throw new Http2Error(
+      codes.HTTP2_COMPRESSION,
+      'Huffman padding is not the most-significant bits of EOS (a non-one bit appears in it)',
+    );
+  }
+  return o === out.length ? out : out.subarray(0, o);
 }

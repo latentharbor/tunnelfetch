@@ -521,3 +521,57 @@ test('expired cookies are purged before live ones are evicted', () => {
   // The cap is 2: the expired cookie must be the one that made room, not keep1.
   assert.equal(jar.headerFor('https://e.test/'), 'keep1=1; keep2=1');
 });
+
+test('pipe characters in cookie name or path never collide', () => {
+  const { jar } = makeJar();
+  jar.setFromResponse('https://e.test/', ['c=1; Path=/a|b', 'b|c=2; Path=/a']);
+  assert.equal(jar.size, 2);
+  assert.equal(jar.headerFor('https://e.test/a|b'), 'c=1');
+  assert.equal(jar.headerFor('https://e.test/a'), 'b|c=2');
+});
+
+test('Leave Secure Cookies Alone: http:// cannot overwrite, delete, or shadow a Secure cookie', () => {
+  const { jar } = makeJar();
+  jar.setFromResponse('https://e.test/', ['sid=good; Secure; Domain=e.test; Path=/']);
+  // Overwrite attempt over http
+  jar.setFromResponse('http://e.test/', ['sid=evil; Domain=e.test; Path=/']);
+  // Delete attempt over http
+  jar.setFromResponse('http://e.test/', ['sid=gone; Domain=e.test; Path=/; Max-Age=0']);
+  // Shadow attempt from subdomain over http
+  jar.setFromResponse('http://sub.e.test/', ['sid=shadow; Path=/']);
+  assert.equal(jar.headerFor('https://e.test/'), 'sid=good');
+  assert.equal(jar.headerFor('https://sub.e.test/'), 'sid=good');
+  assert.equal(jar.headerFor('http://sub.e.test/'), null);
+  assert.equal(jar.rejected, 3);
+  // https:// can still update and delete it
+  jar.setFromResponse('https://e.test/', ['sid=refreshed; Secure; Domain=e.test; Path=/']);
+  assert.equal(jar.headerFor('https://e.test/'), 'sid=refreshed');
+  jar.setFromResponse('https://e.test/', ['sid=gone; Secure; Domain=e.test; Path=/; Max-Age=0']);
+  assert.equal(jar.headerFor('https://e.test/'), null);
+});
+
+test('single cookie size cap rejects name+value > 4096 bytes', () => {
+  const { jar } = makeJar();
+  jar.setFromResponse('https://e.test/', [
+    `a=${'x'.repeat(4095)}`, // 1 + 4095 = 4096 -> accepted
+    `b=${'y'.repeat(4096)}`, // 1 + 4096 = 4097 -> rejected
+  ]);
+  assert.equal(jar.size, 1);
+  assert.equal(jar.rejected, 1);
+  assert.ok(jar.headerFor('https://e.test/').startsWith('a='));
+});
+
+test('parseCookieDate rejects nonexistent calendar dates while accepting valid leap day', () => {
+  assert.equal(parseCookieDate('30 Feb 2024 00:00:00 GMT'), null);
+  assert.equal(parseCookieDate('29 Feb 2023 00:00:00 GMT'), null);
+  assert.equal(parseCookieDate('31 Apr 2024 00:00:00 GMT'), null);
+  assert.equal(parseCookieDate('29 Feb 2024 00:00:00 GMT'), Date.UTC(2024, 1, 29, 0, 0, 0));
+});
+
+test('huge Max-Age clamps to a finite timestamp instead of overflowing to Infinity', () => {
+  const { jar } = makeJar();
+  jar.setFromResponse('https://e.test/', [`a=1; Max-Age=${'9'.repeat(400)}`]);
+  const [c] = jar.entries();
+  assert.equal(Number.isFinite(c.expiry), true, 'finite Max-Age must not become Infinity');
+  assert.ok(c.expiry > 1_000_000_000_000);
+});

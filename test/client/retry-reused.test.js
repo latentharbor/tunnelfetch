@@ -162,3 +162,54 @@ test('a peer that began answering and then died is NOT retried', async () => {
     await client.close();
   }
 });
+
+test('non-idempotent POST and PATCH on a reaped pooled socket are NOT retried', async () => {
+  for (const method of ['POST', 'PATCH']) {
+    const net = fakeNetwork(reapsAfterFirstRequest(async ({ close }) => close()).handler);
+    const client = new Client({ connect: net.connect, forceTunnel: true });
+    try {
+      await (await client.fetch('http://origin.example/one')).text();
+      await assert.rejects(() =>
+        client.fetch('http://origin.example/two', { method, body: 'charge' }),
+      );
+      assert.equal(net.calls.length, 1, `${method} must not be retried automatically`);
+      assert.equal(client.stats.retries, 0);
+    } finally {
+      await client.close();
+    }
+  }
+});
+
+test('failed retry discards the fresh socket once without double-discarding the pooled socket', async () => {
+  let socketIndex = 0;
+  const handler = async ({ reader, write, close }) => {
+    const mine = socketIndex++;
+    let answered = 0;
+    for (;;) {
+      let head;
+      try {
+        head = await readRequestHead(reader);
+      } catch {
+        return;
+      }
+      const declared = Number(head.headers.get('content-length') ?? 0);
+      if (declared > 0) await reader.readExactly(declared, 'request body');
+      if (mine > 0 || answered === 1) return close();
+      answered++;
+      await write(response({ status: 200, body: `socket${mine}` }));
+    }
+  };
+  const net = fakeNetwork(handler);
+  const client = new Client({ connect: net.connect, forceTunnel: true });
+  try {
+    await (await client.fetch('http://origin.example/one')).text();
+    await assert.rejects(() => client.fetch('http://origin.example/two'));
+    assert.equal(net.calls.length, 2);
+    assert.equal(client.stats.retries, 1);
+    assert.equal(client.pool.stats.discarded, 2, 'pooled and fresh discarded once each');
+    assert.equal(net.calls[0].closed, true, 'pooled socket closed');
+    assert.equal(net.calls[1].closed, true, 'fresh retry socket closed, not leaked');
+  } finally {
+    await client.close();
+  }
+});

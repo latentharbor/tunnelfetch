@@ -1,23 +1,17 @@
 /**
- * Normalise a proxy spec. Accepts a URL string (`http://user:pass@host:8080`,
- * `socks5://host:1080`) or an object.
- *
- * `socks5h` is accepted as an alias of `socks5` because that is the spelling curl popularised for
- * "resolve names at the proxy" — which is the only mode this package implements, since the
- * runtime gives us no resolver and remote resolution is also what avoids leaking the target to
- * the local DNS path.
- *
+ * Normalise a proxy spec (URL string or config object). Returns null for absent/empty specs.
+ * Normalised outputs carry a private brand so repeated calls return in O(1) while externally
+ * frozen caller objects are still validated.
  * @param {string | ProxyConfig | null | undefined} spec
  * @returns {ProxyConfig | null}
  */
 export function parseProxy(spec: string | ProxyConfig | null | undefined): ProxyConfig | null;
 /**
  * Open a byte tunnel to `target`, through `proxy` if given.
- *
  * @param {object} args
- * @param {ProxyConfig | string | null} [args.proxy] null/absent means a direct connection
+ * @param {ProxyConfig | string | null} [args.proxy]
  * @param {{hostname: string, port: number}} args.target
- * @param {ConnectFn} args.connect socket factory, injected
+ * @param {ConnectFn} args.connect
  * @param {AbortSignal} [args.signal]
  * @param {object} [args.limits]
  * @returns {Promise<Duplex & { proxied: boolean }>}
@@ -34,8 +28,6 @@ export function openTunnel({ proxy, target, connect, signal, limits }: {
 }): Promise<Duplex & {
     proxied: boolean;
 }>;
-/** Close a duplex without caring whether it was already gone. */
-export function closeQuietly(duplex: any): Promise<void>;
 export type Duplex = {
     readable: ReadableStream<Uint8Array>;
     writable: WritableStream<Uint8Array>;
@@ -49,12 +41,6 @@ export type ConnectFn = (addr: {
     secureTransport?: "off" | "on" | "starttls";
     allowHalfOpen?: boolean;
 }) => Duplex;
-/**
- * `proxyConnection` sets the pre-standard `Proxy-Connection` header on a CONNECT request, or
- * omits it entirely when null. Default 'keep-alive'. The origin never sees this header; the
- * proxy does, so it belongs to whatever fingerprint the proxy is reading. Clients disagree —
- * some send keep-alive, some close, some nothing — and omitting is not the same as 'close'.
- */
 export type ProxyConfig = {
     protocol: "http" | "https" | "socks5" | "socks5h";
     hostname: string;
@@ -63,7 +49,8 @@ export type ProxyConfig = {
     password?: string;
     proxyConnection?: string | null;
 };
+import { quietClose } from '../util/bytes.js';
 import { openDirect } from './direct.js';
 import { openHttpConnect } from './http-connect.js';
 import { openSocks5 } from './socks5.js';
-export { openDirect, openHttpConnect, openSocks5 };
+export { quietClose as closeQuietly, openDirect, openHttpConnect, openSocks5 };

@@ -1,5 +1,4 @@
 /**
- * One frame off the wire. `payload` aliases the reader's buffer and must not be retained.
  * @typedef {object} Frame
  * @property {number} type
  * @property {number} flags
@@ -7,13 +6,10 @@
  * @property {Uint8Array} payload
  */
 /**
- * Read exactly one frame. Enforces our advertised SETTINGS_MAX_FRAME_SIZE on receipt: a peer
- * that sends a larger frame commits a FRAME_SIZE_ERROR (RFC 9113 s4.2), and refusing at the
- * header — before reading the body — is what bounds how much a hostile peer can make us buffer.
- * Returns null only on a clean EOF exactly at a frame boundary.
- *
+ * Read one HTTP/2 frame, enforcing `maxFrameSize` before reading the payload.
+ * Returns null only on a clean EOF at a frame boundary.
  * @param {import('../util/bytes.js').ByteReader} reader
- * @param {number} maxFrameSize the largest payload we will accept
+ * @param {number} [maxFrameSize]
  * @returns {Promise<Frame | null>}
  */
 export function readFrame(reader: import("../util/bytes.js").ByteReader, maxFrameSize?: number): Promise<Frame | null>;
@@ -22,55 +18,81 @@ export function readFrame(reader: import("../util/bytes.js").ByteReader, maxFram
  * @param {number} type
  * @param {number} flags
  * @param {number} streamId
- * @param {Uint8Array} payload
+ * @param {Uint8Array} [payload]
  * @returns {Uint8Array}
  */
 export function serializeFrame(type: number, flags: number, streamId: number, payload?: Uint8Array): Uint8Array;
 /**
- * A SETTINGS frame. `entries` is an array of [id, value]; order is preserved because it is part
- * of the client fingerprint. An ACK carries no payload and sets the ACK flag.
+ * Serialise a SETTINGS frame preserving entry order, or an empty SETTINGS ACK.
  * @param {Array<[number, number]>} entries
  * @param {boolean} [ack]
  * @returns {Uint8Array}
  */
 export function settingsFrame(entries: Array<[number, number]>, ack?: boolean): Uint8Array;
-/** A WINDOW_UPDATE frame (RFC 9113 s6.9). streamId 0 is connection-level. */
-export function windowUpdateFrame(streamId: any, increment: any): Uint8Array<ArrayBufferLike>;
-/** A RST_STREAM frame (RFC 9113 s6.4). */
-export function rstStreamFrame(streamId: any, errorCode: any): Uint8Array<ArrayBufferLike>;
-/** A PING frame (RFC 9113 s6.7). The 8-byte opaque data is echoed on ACK. */
-export function pingFrame(opaque: any, ack?: boolean): Uint8Array<ArrayBufferLike>;
-/** A GOAWAY frame (RFC 9113 s6.8). */
-export function goawayFrame(lastStreamId: any, errorCode: any, debug?: Uint8Array<ArrayBuffer>): Uint8Array<ArrayBufferLike>;
 /**
- * A HEADERS frame carrying a full (already-fragmented-if-needed) block. Never PADDED.
- *
- * PRIORITY is emitted only when `priority` is supplied, because whether a client sends it is part
- * of its identity: curl does not, Chromium does — flags 0x25 with `80 00 00 00 ff`, captured in
- * test/tls/_captured-h2.js. RFC 9113 s5.3.2 deprecates the mechanism and this package ignores
- * every PRIORITY frame it receives, but a frame-level fingerprinter reads whether the flag is set,
- * so refusing to emit it would make the Chromium identity wrong in a way nothing else could fix.
- *
- * The five bytes are exclusive (1 bit) + stream dependency (31) + weight (8). The weight is sent
- * as-is: RFC 7540 s6.3 defines the wire byte as weight-minus-one, so Chromium's 255 is a weight of
- * 256, and passing the byte through keeps this function free of an off-by-one nobody would see.
- *
- * @param {{ exclusive?: boolean, streamDependency?: number, weight: number } | null} [opts.priority]
+ * Serialise a WINDOW_UPDATE frame (RFC 9113 §6.9).
+ * @param {number} streamId
+ * @param {number} increment
+ * @returns {Uint8Array}
  */
-export function headersFrame(streamId: any, block: any, { endStream, endHeaders, priority }?: {
-    endStream?: boolean | undefined;
-    endHeaders?: boolean | undefined;
-    priority?: null | undefined;
-}): Uint8Array<ArrayBufferLike>;
-/** A CONTINUATION frame (RFC 9113 s6.10), for a header block that overflows one frame. */
-export function continuationFrame(streamId: any, block: any, endHeaders: any): Uint8Array<ArrayBufferLike>;
-/** A DATA frame (RFC 9113 s6.1). No padding is ever emitted. */
-export function dataFrame(streamId: any, data: any, endStream: any): Uint8Array<ArrayBufferLike>;
+export function windowUpdateFrame(streamId: number, increment: number): Uint8Array;
 /**
- * Strip a DATA/HEADERS PADDED frame's pad length and padding, returning the meaningful slice.
- * The pad length byte and padding both count against flow control (the caller handles that);
- * this only removes them from the bytes handed onward. A pad length >= the remaining payload is
- * a PROTOCOL_ERROR (RFC 9113 s6.1).
+ * Serialise a RST_STREAM frame (RFC 9113 §6.4).
+ * @param {number} streamId
+ * @param {number} errorCode
+ * @returns {Uint8Array}
+ */
+export function rstStreamFrame(streamId: number, errorCode: number): Uint8Array;
+/**
+ * Serialise a PING frame (RFC 9113 §6.7).
+ * @param {Uint8Array} opaque
+ * @param {boolean} [ack]
+ * @returns {Uint8Array}
+ */
+export function pingFrame(opaque: Uint8Array, ack?: boolean): Uint8Array;
+/**
+ * Serialise a GOAWAY frame (RFC 9113 §6.8).
+ * @param {number} lastStreamId
+ * @param {number} errorCode
+ * @param {Uint8Array} [debug]
+ * @returns {Uint8Array}
+ */
+export function goawayFrame(lastStreamId: number, errorCode: number, debug?: Uint8Array): Uint8Array;
+/**
+ * Serialise a HEADERS frame with optional PRIORITY fields in a single allocation.
+ * @param {number} streamId
+ * @param {Uint8Array} block
+ * @param {{ endStream?: boolean, endHeaders?: boolean,
+ *   priority?: { exclusive?: boolean, streamDependency?: number, weight: number } | null }} [opts]
+ * @returns {Uint8Array}
+ */
+export function headersFrame(streamId: number, block: Uint8Array, { endStream, endHeaders, priority }?: {
+    endStream?: boolean;
+    endHeaders?: boolean;
+    priority?: {
+        exclusive?: boolean;
+        streamDependency?: number;
+        weight: number;
+    } | null;
+}): Uint8Array;
+/**
+ * Serialise a CONTINUATION frame (RFC 9113 §6.10).
+ * @param {number} streamId
+ * @param {Uint8Array} block
+ * @param {boolean} endHeaders
+ * @returns {Uint8Array}
+ */
+export function continuationFrame(streamId: number, block: Uint8Array, endHeaders: boolean): Uint8Array;
+/**
+ * Serialise a DATA frame (RFC 9113 §6.1).
+ * @param {number} streamId
+ * @param {Uint8Array} data
+ * @param {boolean} endStream
+ * @returns {Uint8Array}
+ */
+export function dataFrame(streamId: number, data: Uint8Array, endStream: boolean): Uint8Array;
+/**
+ * Strip padding from a PADDED DATA/HEADERS payload.
  * @param {Uint8Array} payload
  * @returns {{ data: Uint8Array, padLength: number }}
  */
@@ -79,36 +101,32 @@ export function stripPadding(payload: Uint8Array): {
     padLength: number;
 };
 /**
- * The header block fragment inside a HEADERS payload, after removing padding (PADDED) and the
- * priority fields (PRIORITY). Priority is deprecated (RFC 9113 s5.3.2) and its fields are
- * discarded, not acted on.
+ * Extract the header block fragment from a HEADERS payload, stripping PADDED and PRIORITY fields.
  * @param {Uint8Array} payload
  * @param {number} flags
  * @returns {Uint8Array}
  */
 export function headersBlockFragment(payload: Uint8Array, flags: number): Uint8Array;
 /**
- * Parse a SETTINGS payload into [id, value] pairs. Length must be a multiple of 6
- * (RFC 9113 s6.5); anything else is a FRAME_SIZE_ERROR.
+ * Parse a SETTINGS payload into [id, value] pairs.
  * @param {Uint8Array} payload
  * @returns {Array<[number, number]>}
  */
 export function parseSettings(payload: Uint8Array): Array<[number, number]>;
 /**
- * Parse a WINDOW_UPDATE payload. Must be exactly 4 bytes; a zero increment is a protocol error
- * (RFC 9113 s6.9), surfaced by the caller which knows the stream context.
+ * Parse a 4-byte WINDOW_UPDATE payload into its 31-bit increment.
  * @param {Uint8Array} payload
- * @returns {number} the 31-bit increment
+ * @returns {number}
  */
 export function parseWindowUpdate(payload: Uint8Array): number;
 /**
- * Parse a RST_STREAM payload (exactly 4 bytes: an error code).
+ * Parse a 4-byte RST_STREAM payload into its 32-bit error code.
  * @param {Uint8Array} payload
  * @returns {number}
  */
 export function parseRstStream(payload: Uint8Array): number;
 /**
- * Parse a GOAWAY payload (RFC 9113 s6.8): last-stream-id, error code, optional debug data.
+ * Parse a GOAWAY payload (RFC 9113 §6.8).
  * @param {Uint8Array} payload
  * @returns {{ lastStreamId: number, errorCode: number, debug: Uint8Array }}
  */
@@ -117,11 +135,7 @@ export function parseGoaway(payload: Uint8Array): {
     errorCode: number;
     debug: Uint8Array;
 };
-/** The fixed frame header size (RFC 9113 s4.1): 24-bit length, type, flags, 31-bit stream id. */
 export const FRAME_HEADER_SIZE: 9;
-/**
- * One frame off the wire. `payload` aliases the reader's buffer and must not be retained.
- */
 export type Frame = {
     type: number;
     flags: number;

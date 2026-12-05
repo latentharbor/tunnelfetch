@@ -163,3 +163,49 @@ test('a server that negotiates a GREASE cipher is refused, naming GREASE', () =>
   assert.match(err.message, /GREASE/);
   assert.match(err.message, /RFC 8701/);
 });
+
+test('buildClientHello draws one 4-byte seed for GREASE and uses real randomness for shuffle without GREASE', () => {
+  let calls = 0;
+  buildClientHello({
+    hostname: 'example.com',
+    keyShares: [{ group: 0x001d, keyExchange: new Uint8Array(32).fill(7) }],
+    random: new Uint8Array(32).fill(1),
+    legacySessionId: new Uint8Array(32).fill(2),
+    grease: true,
+    randomBytes: (n) => {
+      calls++;
+      return new Uint8Array(n).fill(calls);
+    },
+  });
+  assert.equal(calls, 1, 'GREASE seed must call randomBytes(4) once, not 4 times');
+
+  // extensionOrder: shuffle with grease: false must use randomBytes, not a hardcoded seed
+  const a = parse(
+    hello({
+      grease: false,
+      extensionOrder: SHUFFLE_EXTENSIONS,
+      randomBytes: () => Uint8Array.of(0, 0, 0, 7),
+    }),
+  ).types;
+  const b = parse(
+    hello({
+      grease: false,
+      extensionOrder: SHUFFLE_EXTENSIONS,
+      randomBytes: () => Uint8Array.of(0, 0, 0, 99),
+    }),
+  ).types;
+  assert.notDeepEqual(a, b, 'shuffle without GREASE must depend on randomBytes');
+});
+
+test('buildClientHello honors omitExtensions for all extension IDs and validates legacySessionId <= 32', () => {
+  const omitted = parse(
+    hello({
+      omitExtensions: [EXTENSION.server_name, EXTENSION.alpn, EXTENSION.extended_master_secret],
+    }),
+  ).types;
+  assert.ok(!omitted.includes(EXTENSION.server_name));
+  assert.ok(!omitted.includes(EXTENSION.alpn));
+  assert.ok(!omitted.includes(EXTENSION.extended_master_secret));
+
+  throwsCode(() => hello({ legacySessionId: new Uint8Array(33) }), 'CONFIG_INVALID');
+});

@@ -1,6 +1,6 @@
 {
   "name": "tunnelfetch",
-  "version": "1.13.1",
+  "version": "1.14.0",
   "description": "A fetch-shaped HTTP client that can route through HTTP CONNECT / HTTPS / SOCKS5 proxies on runtimes with only raw TCP, such as Cloudflare Workers. Implements TLS in userland because the runtime cannot verify a tunnelled peer.",
   "keywords": [
     "fetch",
@@ -39,6 +39,10 @@
     "./http1": {
       "types": "./types/http1/index.d.ts",
       "default": "./src/http1/index.js"
+    },
+    "./http2": {
+      "types": "./types/http2/index.d.ts",
+      "default": "./src/http2/index.js"
     },
     "./tls": {
       "types": "./types/tls/index.d.ts",
